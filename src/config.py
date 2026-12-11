@@ -20,6 +20,10 @@ class QdrantSettings(BaseSettings):
     port: int = 6333
     collection_name: str = "ctx_default"
     vector_size: int = 1536
+    # Full-text index on memory `content` (QDRANT_CONTENT_TEXT_INDEX). Off by
+    # default: it is far bigger than the scalar indexes; see
+    # docs/notes/payload-index-backfill.md.
+    content_text_index: bool = False
 
     model_config = SettingsConfigDict(
         env_prefix="QDRANT_",

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -13,6 +14,9 @@ from qdrant_client.models import (
     Filter,
     MatchValue,
     PointStruct,
+    TextIndexParams,
+    TextIndexType,
+    TokenizerType,
     VectorParams,
 )
 
@@ -24,6 +28,8 @@ VECTOR_SIZE = 1536  # OpenAI ada-002 / sentence-transformers default
 
 T = TypeVar("T")
 
+logger = logging.getLogger(__name__)
+
 # Payload indexes on every memory collection (ctx_<slug>, ctx_users): the
 # fields every hot filter uses.
 MEMORY_PAYLOAD_SCHEMA: dict[str, Any] = {
@@ -33,7 +39,40 @@ MEMORY_PAYLOAD_SCHEMA: dict[str, Any] = {
     "project": "keyword",
     "session_id": "keyword",
     "type": "keyword",
+    # Sorting/ranges (created_at: stored as datetime.isoformat(); naive legacy
+    # values are read by Qdrant as UTC), importance sort, pinned filters, and
+    # the origin/type filters of the dashboard (stored under metadata).
+    "created_at": "datetime",
+    "importance": "float",
+    "is_pinned": "bool",
+    "metadata.origin": "keyword",
+    "metadata.type": "keyword",
 }
+
+# Opt-in (QDRANT_CONTENT_TEXT_INDEX / scripts/ensure_payload_indexes.py
+# --with-content-text): same tokenizer settings as the code index's content index.
+CONTENT_TEXT_INDEX = TextIndexParams(
+    type=TextIndexType.TEXT, tokenizer=TokenizerType.WORD, lowercase=True, min_token_len=2
+)
+
+
+class IndexFailure(NamedTuple):
+    """A payload index that could not be created."""
+
+    collection: str
+    field: str
+    schema: str
+    error: str
+
+
+def schema_type(field_schema: Any) -> str:
+    """The Qdrant type name of a field-schema value: "keyword" for "keyword" or
+    PayloadSchemaType.KEYWORD, "text" for TextIndexParams or {"type": "text"}."""
+    if isinstance(field_schema, dict):
+        field_schema = field_schema.get("type", "")
+    elif hasattr(field_schema, "type") and not hasattr(field_schema, "value"):
+        field_schema = field_schema.type
+    return str(getattr(field_schema, "value", field_schema))
 
 
 def is_missing_collection(exc: BaseException) -> bool:
@@ -115,7 +154,11 @@ class QdrantStorage:
         if self._collection_name.endswith("__index"):
             from src.core.index import INDEX_PAYLOAD_SCHEMA
             return dict(INDEX_PAYLOAD_SCHEMA)
-        return MEMORY_PAYLOAD_SCHEMA
+        schema = dict(MEMORY_PAYLOAD_SCHEMA)
+        from src.config import settings
+        if settings.qdrant.content_text_index:
+            schema["content"] = CONTENT_TEXT_INDEX
+        return schema
 
     async def collection_exists(self) -> bool:
         """Read-only existence check (never creates)."""
@@ -136,7 +179,14 @@ class QdrantStorage:
                 # Two writers raced to create it: the loser's 409 is success.
                 if exc.status_code != 409:
                     raise
-        await self.ensure_payload_indexes(self.payload_schema())
+        failures = await self.ensure_payload_indexes(self.payload_schema())
+        if failures:
+            logger.error(
+                "%s: %d payload index(es) could not be created (%s); the collection "
+                "works but those filters are unindexed. Re-run "
+                "scripts/ensure_payload_indexes.py once the cause is fixed.",
+                self._collection_name, len(failures), ", ".join(f.field for f in failures),
+            )
 
     async def _write(self, op: Callable[[], Awaitable[T]]) -> T:
         """Run a write; if the collection was deleted under a running server,
@@ -166,14 +216,42 @@ class QdrantStorage:
                 return empty
             raise
 
-    async def ensure_payload_indexes(self, schema: dict[str, Any]) -> None:
-        """Idempotently create payload indexes. Values are either a Qdrant
-        field-schema string ("keyword", "integer", "bool") or a params object
-        (e.g. TextIndexParams). Failures are logged and swallowed — an index
-        is an optimization, never a reason to refuse startup."""
-        import logging
-        logger = logging.getLogger(__name__)
+    async def ensure_payload_indexes(self, schema: dict[str, Any]) -> list[IndexFailure]:
+        """Create the payload indexes `schema` asks for that are missing.
+
+        Values are a Qdrant field-schema string ("keyword", "integer", "bool",
+        "datetime", "float") or a params object (e.g. TextIndexParams).
+
+        Qdrant 1.17 accepts create_payload_index for a field that is already
+        indexed with the same type (a no-op) but silently REPLACES the index when
+        the type differs, so the collection's current payload_schema is read first:
+        fields already indexed with the right type are skipped, and a field indexed
+        with another type is left alone with a warning. Anything else that raises
+        is a real failure: it is logged at ERROR (collection, field, schema) and
+        returned, and the remaining fields are still attempted. Never raises.
+        """
+        have: dict[str, str] = {}
+        try:
+            info = await self._client.get_collection(self._collection_name)
+            have = {
+                f: str(getattr(i.data_type, "value", i.data_type))
+                for f, i in (info.payload_schema or {}).items()
+            }
+        except Exception as exc:
+            logger.warning(
+                "%s: could not read payload_schema (%s); creating every index",
+                self._collection_name, exc,
+            )
+        failures: list[IndexFailure] = []
         for field, field_schema in schema.items():
+            want = schema_type(field_schema)
+            if field in have:
+                if have[field] != want:
+                    logger.warning(
+                        "%s.%s is indexed as %s, schema wants %s; left unchanged",
+                        self._collection_name, field, have[field], want,
+                    )
+                continue
             try:
                 await self._client.create_payload_index(
                     collection_name=self._collection_name,
@@ -181,11 +259,13 @@ class QdrantStorage:
                     field_schema=field_schema,
                 )
             except Exception as exc:
-                # "already exists" lands here too — that's the common case
-                logger.debug(
-                    "Payload index %s.%s not created: %s",
-                    self._collection_name, field, exc,
+                failure = IndexFailure(self._collection_name, field, want, str(exc) or repr(exc))
+                logger.error(
+                    "Payload index %s.%s (%s) could not be created: %s",
+                    failure.collection, failure.field, failure.schema, failure.error,
                 )
+                failures.append(failure)
+        return failures
 
     # ------------------------------------------------------------------
     # Point-level helpers for the code/doc index (deterministic ids,

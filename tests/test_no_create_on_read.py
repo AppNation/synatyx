@@ -11,7 +11,7 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 from src.core.project import ProjectManager
 from src.models.context import ContextItem
 from src.models.memory_layer import MemoryLayer
-from src.storage.qdrant import QdrantStorage, is_missing_collection
+from src.storage.qdrant import MEMORY_PAYLOAD_SCHEMA, QdrantStorage, is_missing_collection
 from src.transports.mcp.server import SynatyxMCPServer
 
 NO_COLLECTION = (
@@ -149,7 +149,8 @@ async def test_upsert_recreates_a_deleted_collection_and_retries() -> None:
     s = _storage(client)
     await s.upsert(_item())
     assert client.created == 1
-    assert client.indexes == 6  # memory payload indexes installed on recreate
+    # memory payload indexes installed on recreate
+    assert client.indexes == len(MEMORY_PAYLOAD_SCHEMA)
     assert client.calls.count("upsert") == 2  # 404, then the retry
 
 
@@ -239,9 +240,9 @@ async def test_routing_existing_collection_gets_indexes_once(
     _patch_client(monkeypatch, client)
     pm = ProjectManager(FakeRedis(), QdrantStorage())  # type: ignore[arg-type]
     first = await pm.get_storage_for("old")
-    assert client.indexes == 6 and client.created == 0
+    assert client.indexes == len(MEMORY_PAYLOAD_SCHEMA) and client.created == 0
     assert await pm.get_storage_for("old") is first
-    assert client.indexes == 6  # cached: no second pass
+    assert client.indexes == len(MEMORY_PAYLOAD_SCHEMA)  # cached: no second pass
 
 
 async def test_set_project_is_a_write_and_creates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -251,7 +252,7 @@ async def test_set_project_is_a_write_and_creates(monkeypatch: pytest.MonkeyPatc
     pm = ProjectManager(redis, QdrantStorage())  # type: ignore[arg-type]
     slug, _ = await pm.set_project("u", "My Proj")
     assert slug == "my_proj" and redis.pointer == "my_proj"
-    assert client.created == 1 and client.indexes == 6
+    assert client.created == 1 and client.indexes == len(MEMORY_PAYLOAD_SCHEMA)
 
 
 # -- dispatch: Postgres-only tools skip Qdrant routing -----------------------
