@@ -61,6 +61,9 @@ class FakeClient:
         self.indexed.append((field_name, wait))
         self.schema[field_name] = schema_type(field_schema)
 
+    async def close(self) -> None:
+        return None
+
     async def upsert(self, **_: Any) -> None:
         self.upserts += 1
         if not self.exists:
@@ -255,3 +258,81 @@ async def test_startup_default_collection_existing_is_left_alone_when_off(gate: 
     default = _storage(client, settings.qdrant.collection_name)  # what the lifespan builds
     await default.init_collection()
     assert bool(client.indexed) is gate
+
+
+# ── the index watcher (main._index_watch_loop, every INDEX_WATCH interval) ───
+
+class _Stop(Exception):
+    pass
+
+
+async def _watcher_pass(
+    monkeypatch: pytest.MonkeyPatch, client: FakeClient, slug: str = "proj"
+) -> None:
+    """Run exactly one pass of the watcher loop against `client`."""
+    import main
+
+    monkeypatch.setattr("src.storage.qdrant.AsyncQdrantClient", lambda **_: client)
+    monkeypatch.setattr(
+        "src.core.index.discover_projects", lambda root: [(slug, "/tmp/does-not-matter")]
+    )
+
+    class _Svc:
+        def __init__(self, storage: Any, slug: str) -> None:
+            pass
+
+        async def index(self, *_: Any, **__: Any) -> Any:
+            return types.SimpleNamespace(
+                files_indexed=0, files_unchanged=0, chunks_deleted=0
+            )
+
+    monkeypatch.setattr("src.core.index.IndexService", _Svc)
+
+    async def stop(_: float) -> None:
+        raise _Stop
+
+    monkeypatch.setattr(main.asyncio, "sleep", stop)
+    cfg = types.SimpleNamespace(
+        default_user_id="u",
+        qdrant=types.SimpleNamespace(host="localhost", port=6333),
+        index=types.SimpleNamespace(
+            roots=["/r"], watch_user_id="u", max_files_per_project=10, run_interval_hours=1
+        ),
+    )
+    with pytest.raises(_Stop):
+        await main._index_watch_loop(cfg)
+
+
+async def test_the_watcher_pass_on_an_existing_index_collection_builds_nothing_when_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", False)
+    client = FakeClient(exists=True, schema={"user_id": "keyword", "path": "keyword"})
+    await _watcher_pass(monkeypatch, client)
+    assert client.created == 0 and client.indexed == []
+    assert client.schema == {"user_id": "keyword", "path": "keyword"}
+
+
+async def test_the_watcher_pass_on_an_existing_index_collection_ensures_the_schema_when_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.index import INDEX_PAYLOAD_SCHEMA
+
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", True)
+    client = FakeClient(exists=True, schema={"user_id": "keyword"})
+    await _watcher_pass(monkeypatch, client)
+    assert {f for f, _ in client.indexed} == set(INDEX_PAYLOAD_SCHEMA) - {"user_id"}
+    assert all(w is False for _, w in client.indexed)
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_the_watcher_pass_creates_a_new_index_collection_with_its_own_schema(
+    on: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.core.index import INDEX_PAYLOAD_SCHEMA
+
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", on)
+    client = FakeClient(exists=False)
+    await _watcher_pass(monkeypatch, client)
+    assert client.created == 1
+    assert {f for f, _ in client.indexed} == set(INDEX_PAYLOAD_SCHEMA)  # not the memory schema
