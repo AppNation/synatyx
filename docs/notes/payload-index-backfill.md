@@ -34,15 +34,23 @@ Until a collection is backfilled the dashboard still answers on it, only slower
 (`/items` reports `order_mode: "scan"`). This script ignores the setting: it is the
 deliberate path, and it waits for each build (`wait=true`) and verifies it.
 
-1. **Take a snapshot** (Qdrant keeps working while it runs):
+1. **Take a snapshot** (Qdrant keeps working while it runs). In production Qdrant is
+   **not published on the host** (`docker-compose.yml` gives the `qdrant` service no
+   `ports`), so `curl http://localhost:6333` does not work there. Run the call from
+   inside the compose network, through the app container:
    ```bash
    # one collection
-   curl -X POST "http://localhost:6333/collections/ctx_synatyx/snapshots"
+   docker compose exec -T synatyx-mcp python -c "import httpx; print(httpx.post('http://qdrant:6333/collections/ctx_synatyx/snapshots', timeout=None).json())"
    # or all of them at once: a full storage snapshot
-   curl -X POST "http://localhost:6333/snapshots"
+   docker compose exec -T synatyx-mcp python -c "import httpx; print(httpx.post('http://qdrant:6333/snapshots', timeout=None).json())"
    ```
-   Snapshots are written inside the Qdrant container's `/qdrant/snapshots`.
-   Copy them off the host if you want a real backup.
+   Snapshots are written inside the Qdrant container's `/qdrant/snapshots`, which is
+   **not in a volume** (only `/qdrant/storage` is). Any container recreate discards
+   them, including the `docker compose up -d` that applies the `qdrant/qdrant:v1.17.1`
+   pin. **Copy them off the container before any recreate:**
+   ```bash
+   docker cp context_engine_qdrant:/qdrant/snapshots /root/qdrant-snapshots-$(date +%Y%m%d)
+   ```
 2. Pick a quiet moment. Index builds run in the background of the Qdrant
    process and compete with searches for CPU and disk.
 
@@ -94,7 +102,7 @@ docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py --ap
 Then work through the rest **in batches**, not all at once:
 
 ```bash
-docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py --apply --limit 5
+docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py --apply --limit 50
 ```
 
 `--limit N` processes at most N collections that still need work, in sorted name
@@ -105,17 +113,19 @@ are skipped and do not count. After each collection it prints
 `remaining 0`. Without `--limit` it does everything in one go.
 
 **Between batches, check Qdrant's memory maps** (index builds map memory; the kernel
-limit is `vm.max_map_count`). On the host:
+limit is `vm.max_map_count`). Measured cost: about **35 maps per index** and about
+**178 per memory collection**, so a batch of 50 adds roughly **9k maps**. On the host:
 
 ```bash
 sysctl vm.max_map_count          # the limit
-docker top <qdrant-container>    # the Qdrant process id(s) on the host
-wc -l /proc/<pid>/maps           # maps in use, for each pid from docker top
+CID=$(docker compose ps -q qdrant); for p in $(docker top $CID -o pid | tail -n +2); do echo "$p $(cat /proc/$p/comm) $(wc -l < /proc/$p/maps)"; done
 ```
 
-Compare the count with the limit: stay under about **70%** of `vm.max_map_count`.
-If a batch leaves it above that, stop, wait for it to settle (or raise the limit
-deliberately) before the next batch; do not keep going.
+The loop prints `pid command maps` for each process in the Qdrant container. Take a
+reading before the first batch and after every batch. **Stop** if a batch added more
+than about **18k** maps (twice the expectation), or if the total passes **70%** of
+`vm.max_map_count`: wait for it to settle (or raise the limit deliberately) before the
+next batch; do not keep going.
 
 - One collection at a time, one field at a time, each waiting until Qdrant
   reports the index built (`wait=true`).
@@ -152,8 +162,7 @@ docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py
 Or check one collection's schema directly, the same data the script reads:
 
 ```bash
-curl -s http://localhost:6333/collections/ctx_synatyx | \
-  python3 -c "import sys,json; print(sorted(json.load(sys.stdin)['result']['payload_schema']))"
+docker compose exec -T synatyx-mcp python -c "import httpx; print(sorted(httpx.get('http://qdrant:6333/collections/ctx_synatyx').json()['result']['payload_schema']))"
 ```
 
 Every field in the table above should be listed with a `points` count that

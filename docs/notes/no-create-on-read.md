@@ -8,8 +8,11 @@ MCP call carrying `project` created its collection first, reads included.
 
 1. **Routing never creates.** `ProjectManager` (`get_storage`, `get_storage_for`,
    `get_l4_storage`, `get_index_storage`) returns a `QdrantStorage` for the slug. On a
-   cache miss it checks `collection_exists`: if the collection exists its payload
-   indexes are ensured (idempotent, as before); if not, it returns an un-created view.
+   cache miss it checks `collection_exists`: if the collection exists and
+   `QDRANT_BUILD_INDEXES_ON_EXISTING=true`, its payload indexes are ensured (idempotent,
+   `wait=false`); by default (the setting off) nothing is created on an existing
+   collection, indexes included; if the collection does not exist, it returns an
+   un-created view.
 2. **Reads of a missing collection are empty.** `QdrantStorage` read methods (`search`,
    `query_dense`, `list_items`, `count_items`, `collection_stats`, `get_by_id`,
    `get_item`, `get_vector`, `retrieve_points`, `scroll_by_conditions`, `text_search`,
@@ -18,8 +21,8 @@ MCP call carrying `project` created its collection first, reads included.
    collection that doesn't exist. A 404 for a missing point, a 400, a 500 or a
    connection error still raises.
 3. **Inserting points creates.** `upsert`, `upsert_points` and `skill_upsert` run
-   through `_write`: on collection-not-found they call `init_collection()` (collection +
-   payload indexes; the index twin `ctx_<slug>__index` gets the index schema) and retry
+   through `_write`: on collection-not-found they call `init_collection()` (a NEW collection
+   with its payload indexes; the index twin `ctx_<slug>__index` gets the index schema) and retry
    once. This also recreates a collection deleted under a running server.
 4. **Everything else never creates.** `set_payload`, `deprecate`, `undeprecate`,
    `set_pinned`, `touch`, `delete`, `hard_delete`, `delete_by_user`,
@@ -34,7 +37,10 @@ MCP call carrying `project` created its collection first, reads included.
 7. `docker-compose.yml` and `docker-compose.local.yml` pin `qdrant/qdrant:v1.17.1`.
 
 Left as is: `main.py` / `http_server.py` startup still `init_collection()` the one
-default collection `ctx_default` (once per process, not per request).
+default collection `ctx_default` (once per process, not per request). It creates the
+collection, with its payload indexes, only if it does not exist; an existing
+`ctx_default` gets no index unless `QDRANT_BUILD_INDEXES_ON_EXISTING=true` (see
+`payload-index-backfill.md`).
 
 ## What a caller sees when the collection is missing: before and after
 
