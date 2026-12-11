@@ -13,12 +13,14 @@ dependencies = [
     # Vector DB
     "qdrant-client>=1.10.0",
     # Cache & Pub/Sub
-    "redis[hiredis]>=5.0.0",
+    # <8: the image installs unlocked and now resolves redis 8; uv.lock is on 7
+    "redis[hiredis]>=5.0.0,<8",
     # PostgreSQL (async ORM)
     "sqlalchemy[asyncio]>=2.0.0",
     "asyncpg>=0.29.0",
     "alembic>=1.13.0",
-    "openai>=1.35.0",
+    # <3: the image installs unlocked and now resolves openai 3; uv.lock is on 2
+    "openai>=1.35.0,<3",
     # MCP — pinned below 2.0: the Dockerfile installs from pyproject (not
     # uv.lock), and mcp 2.0 removed mcp.server.fastmcp, breaking fresh builds
     "mcp>=1.28.1,<2",
