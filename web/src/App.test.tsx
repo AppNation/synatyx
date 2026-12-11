@@ -90,6 +90,29 @@ describe("App", () => {
     expect(calls("/briefs")).toBe(1);
   });
 
+  it("has no Stale-only filter or row tag on Memories, and links to Hygiene instead", async () => {
+    sessionStorage.setItem("synatyx_admin_key", "k");
+    window.history.pushState({}, "", "/dashboard/memories?project=synatyx&user=tom");
+    render(<App />);
+    await screen.findByRole("heading", { name: "Memories", level: 1 });
+    expect(screen.queryByLabelText("Stale only")).not.toBeInTheDocument();
+    expect(screen.queryByText("possibly stale")).not.toBeInTheDocument();
+    const link = await screen.findByRole("link", { name: /Possibly stale memories/ });
+    expect(link.getAttribute("href")).toBe("/dashboard/hygiene?project=synatyx&user=tom");
+    expect(calls("/hygiene")).toBe(0); // no extra request just for a link
+    const [url] = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.find(([u]) => String(u).includes("/items")) as [string];
+    expect(new URL(url, "http://x").searchParams.has("stale")).toBe(false);
+  });
+
+  it("redirects an old /memories?stale=1 link to Hygiene with the scope kept", async () => {
+    sessionStorage.setItem("synatyx_admin_key", "k");
+    window.history.pushState({}, "", "/dashboard/memories?project=synatyx&user=tom&stale=1");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Hygiene", level: 1 })).toBeInTheDocument();
+    expect(window.location.pathname + window.location.search).toBe("/dashboard/hygiene?project=synatyx&user=tom");
+    expect(calls("/items")).toBe(0);
+  });
+
   it("fills the user switcher with ONE request, however many collections there are", async () => {
     sessionStorage.setItem("synatyx_admin_key", "k");
     render(<App />);

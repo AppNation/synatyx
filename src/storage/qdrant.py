@@ -14,10 +14,13 @@ import httpx
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
+    Direction,
     Distance,
     FieldCondition,
     Filter,
     MatchValue,
+    OrderBy,
+    OrderByQuery,
     PointStruct,
     TextIndexParams,
     TextIndexType,
@@ -461,6 +464,47 @@ class QdrantStorage:
             with_vectors=False,
             **extra,
         )
+
+    async def query_ordered(
+        self,
+        conditions: list[Any],
+        key: str,
+        descending: bool,
+        offset: int,
+        limit: int,
+        with_payload: bool | list[str] = True,
+    ) -> list[Any]:
+        """One page of the points matching `conditions`, ordered by payload field
+        `key` (needs a payload index on it), skipping `offset` rows (an int: scroll
+        can't combine order_by with an offset, query_points can). Points WITHOUT
+        `key` are not returned at all: add a has-key condition and list those
+        separately. Equal keys come back in a stable order. Cost grows with
+        offset + limit."""
+        response = await self._read(
+            lambda: self._client.query_points(
+                collection_name=self._collection_name,
+                query=OrderByQuery(
+                    order_by=OrderBy(
+                        key=key, direction=Direction.DESC if descending else Direction.ASC
+                    )
+                ),
+                query_filter=Filter(must=conditions) if conditions else None,
+                limit=limit,
+                offset=offset,
+                with_payload=with_payload,
+                with_vectors=False,
+            ),
+            None,
+        )
+        return [] if response is None else list(response.points)
+
+    async def has_text_index(self, field: str = "content") -> bool:
+        """True when `field` has a full-text payload index (the opt-in content index)."""
+        info = await self._read(
+            lambda: self._client.get_collection(self._collection_name), None
+        )
+        item = (getattr(info, "payload_schema", None) or {}).get(field)
+        return item is not None and schema_type(getattr(item, "data_type", item)) == "text"
 
     async def count_matching(self, conditions: list[Any]) -> int:
         """Exact count of points matching all `conditions` (0 if the collection

@@ -122,7 +122,6 @@ export interface ItemsQuery {
   q?: string;
   origin?: string;
   type?: string;
-  stale?: boolean;
   include_deprecated?: boolean;
   from?: string;
   to?: string;
@@ -137,9 +136,11 @@ export interface ItemsPage {
   offset?: number;
   generated_at?: string;
   total: number;
-  /** true when the server hit its 5000-item scan cap */
+  /** true when a server cap was hit: the q scan (5000 payloads) or the missing-sort-field segment */
   capped?: boolean;
-  items: (MemoryItem & { possibly_stale?: boolean })[];
+  /** how q was matched: a case-insensitive substring scan, or the content text index (whole words) */
+  q_mode?: "substring" | "text-index";
+  items: MemoryItem[];
 }
 export interface RelatedRef {
   id: string;

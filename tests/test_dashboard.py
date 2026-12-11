@@ -28,15 +28,20 @@ from src.transports.mcp.dashboard import (
     api_users,
     dashboard_page,
 )
+from tests.fake_qdrant_query import QdrantQueryFake
 from tests.fake_tasks import TaskQueryFake
 
 
-class FakeQdrant:
+class FakeQdrant(QdrantQueryFake):
     """Duck-typed stand-in for QdrantStorage covering the dashboard's needs."""
 
     def __init__(self, collections: dict[str, list[dict[str, Any]]]) -> None:
         self._collections = collections
         self._scope = next(iter(collections), "ctx_default")
+        self.ops: list[str] = []
+
+    def _rows(self) -> list[tuple[str, dict[str, Any]]]:
+        return [(i["_id"], i) for i in self._collections[self._scope]]
 
     async def get_all_collections(self) -> list[str]:
         return list(self._collections) + ["not_a_ctx_collection"]

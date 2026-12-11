@@ -139,10 +139,10 @@ export const collectionFor = (project: string): string => `ctx_${project}`;
 export const projectOf = (collection: string): string => collection.replace(/^ctx_/, "");
 const itemsIn = (collection: string): MockItem[] =>
   mockStore().items.filter((x) => collectionFor(x.project ?? "") === collection);
-const toRow = (x: MockItem): MemoryItem & { possibly_stale: boolean } => ({
+const toRow = (x: MockItem): MemoryItem => ({
   id: x.id, content: x.content, truncated: x.truncated, memory_layer: x.memory_layer, importance: x.importance,
   is_pinned: x.is_pinned, is_deprecated: x.is_deprecated, origin: x.origin, type: x.type, checkpoint_name: x.checkpoint_name,
-  user_id: x.user_id, session_id: x.session_id, project: x.project, created_at: x.created_at, possibly_stale: x.possibly_stale,
+  user_id: x.user_id, session_id: x.session_id, project: x.project, created_at: x.created_at,
 });
 const byLayer = (xs: MockItem[]): Record<Layer, number> => {
   const b: Record<Layer, number> = { L1: 0, L2: 0, L3: 0, L4: 0 };
@@ -151,7 +151,7 @@ const byLayer = (xs: MockItem[]): Record<Layer, number> => {
 };
 
 // ── pure helpers (exported for tests) ───────────────────────────
-export function filterSortPage(rows: (MemoryItem & { possibly_stale?: boolean })[], q: ItemsQuery): ItemsPage {
+export function filterSortPage(rows: MemoryItem[], q: ItemsQuery): ItemsPage {
   const needle = q.q?.toLowerCase() ?? "";
   const xs = rows.filter(
     (x) =>
@@ -160,7 +160,6 @@ export function filterSortPage(rows: (MemoryItem & { possibly_stale?: boolean })
       (!q.user || x.user_id === q.user) &&
       (!q.origin || x.origin === q.origin) &&
       (!q.type || x.type === q.type) &&
-      (!q.stale || !!x.possibly_stale) &&
       (q.include_deprecated || !x.is_deprecated) &&
       (!q.from || (x.created_at ?? "") >= q.from) &&
       (!q.to || (x.created_at ?? "") <= q.to),
@@ -248,7 +247,7 @@ export const api = {
       return request<ItemsPage>("/items", {
         query: {
           collection: q.collection, layer: q.layer, user: q.user, q: q.q, origin: q.origin, type: q.type,
-          stale: q.stale, include_deprecated: q.include_deprecated, from: q.from, to: q.to,
+          include_deprecated: q.include_deprecated, from: q.from, to: q.to,
           offset: q.offset, limit: q.limit, sort: q.sort ? `${q.dir === "asc" ? "" : "-"}${q.sort}` : undefined,
         },
         signal,

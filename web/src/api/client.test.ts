@@ -13,9 +13,9 @@ describe("request", () => {
   it("sends the admin key and query to /dashboard/api", async () => {
     auth.set("k-123");
     const fetch = stubFetch(200, { total: 0, items: [] });
-    await api.itemsPage({ collection: "ctx_synatyx", layer: "L3", q: "qdrant", stale: true, offset: 50, limit: 25, sort: "importance", dir: "desc" });
+    await api.itemsPage({ collection: "ctx_synatyx", layer: "L3", q: "qdrant", offset: 50, limit: 25, sort: "importance", dir: "desc" });
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("/dashboard/api/items?collection=ctx_synatyx&layer=L3&q=qdrant&stale=true&offset=50&limit=25&sort=-importance");
+    expect(url).toBe("/dashboard/api/items?collection=ctx_synatyx&layer=L3&q=qdrant&offset=50&limit=25&sort=-importance");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer k-123");
   });
 
@@ -78,10 +78,9 @@ describe("filterSortPage (mock paging)", () => {
     expect(filterSortPage(rows, { collection: "x" }).items.map((r) => r.id)).toEqual(["a", "b", "d"]);
     expect(filterSortPage(rows, { collection: "x", include_deprecated: true }).total).toBe(4);
   });
-  it("filters by layer, text and staleness and pages", () => {
+  it("filters by layer and text and pages", () => {
     expect(filterSortPage(rows, { collection: "x", layer: "L2" }).items.map((r) => r.id)).toEqual(["b"]);
     expect(filterSortPage(rows, { collection: "x", q: "qdrant" }).items.map((r) => r.id)).toEqual(["d"]);
-    expect(filterSortPage(rows, { collection: "x", stale: true }).items.map((r) => r.id)).toEqual(["d"]);
     const p = filterSortPage(rows, { collection: "x", sort: "importance", dir: "asc", offset: 1, limit: 1 });
     expect(p).toMatchObject({ total: 3 });
     expect(p.items.map((r) => r.id)).toEqual(["d"]);

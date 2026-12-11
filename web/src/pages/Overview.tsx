@@ -61,7 +61,7 @@ export function OverviewPage() {
   ];
   if (hygiene.data) {
     const h = hygiene.data;
-    if (h.stale.length) attention.push({ icon: "file", color: "var(--warn)", title: `${h.stale.length} memories possibly stale`, detail: "Their source files changed since they were stored", to: scoped("/memories", sp, { stale: "1" }) });
+    if (h.stale.length) attention.push({ icon: "file", color: "var(--warn)", title: `${h.stale.length} memories possibly stale`, detail: "Their source files changed since they were stored", to: scoped("/hygiene", sp) });
     if (h.expiring_7d) attention.push({ icon: "clock", color: "var(--rose)", title: `${h.expiring_7d} items expire in 7 days`, detail: "Unpinned items past their decay window", to: scoped("/hygiene", sp) });
     if (h.duplicates.length) attention.push({ icon: "dup", color: "var(--r-alternative_to)", title: `${h.duplicates.length} duplicate suggestions`, detail: "alternative_to pairs waiting for keep / deprecate", to: scoped("/hygiene", sp) });
   }
