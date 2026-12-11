@@ -15,15 +15,15 @@ is a throwaway default and the embeddings key is `dummy-local` (a local stub ans
 | `inproc_modules.py` | Runs the real ASGI app in-process, drives it with `client.py` in a separate process, then asserts `jwt` is not in `sys.modules` and `cryptography` is only the bare package imported by `redis.utils` (its availability probe; no hazmat/x509/fernet). Positive controls guard against a vacuous pass. |
 | `client.py` | MCP client used by `smoke.sh` (runs inside the image). |
 
-`make install` (and so `verify.sh`) installs **unlocked**; the Docker image does too. The
-image smoke is what proves the shipped dependency set.
+`verify.sh` installs from the lock; the Docker image installs **unlocked**, so the image
+smoke is what proves the shipped dependency set.
 
 ## Full verification
 
 ```sh
 REF=update/dashboard bash scripts/verify/verify.sh      # from the repo root
 ```
-Needs docker, uv, node. Ports (override with `QPORT`, `PPORT`, `E2E_PORT`): 36333, 35432, 34173.
+Needs docker, uv, node. Installs from `uv.lock` (`uv sync --locked --extra dev`, Python `PYV`, default 3.12 like the image) and prints the key dependency versions; any skipped pytest test fails the run. Ports (override with `QPORT`, `PPORT`, `E2E_PORT`): 36333, 35432, 34173.
 Containers `syn-verify-qdrant` and `syn-verify-pg` are removed on exit.
 
 ## Image smoke

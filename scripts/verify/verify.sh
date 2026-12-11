@@ -13,6 +13,7 @@ WT="${WT:-/tmp/syn-verify-wt}"                   # fresh detached worktree
 QPORT="${QPORT:-36333}"                          # throwaway Qdrant (HTTP)
 PPORT="${PPORT:-35432}"                          # throwaway Postgres
 E2E_PORT="${E2E_PORT:-34173}"                    # Playwright's vite preview
+PYV="${PYV:-3.12}"                               # same Python as the Docker image
 SECONDS=0
 LOG_DIR="$(mktemp -d)"
 
@@ -34,7 +35,7 @@ git -C "$WT" log --oneline -1
 
 # Fail the run if a pytest summary line reports skipped tests.
 no_skips() {
-  if grep -E '^=+ .*[0-9]+ skipped' "$1"; then
+  if grep -E '^SKIPPED|[0-9]+ skipped.* in [0-9.]+s' "$1"; then
     echo "FAIL: pytest skipped tests (see -rs lines above); a verification run must skip nothing" >&2
     exit 1
   fi
@@ -50,7 +51,7 @@ until docker exec syn-verify-pg pg_isready -U context_engine -d context_engine >
 
 echo "== install (from uv.lock, dev extra only) =="
 cd "$WT"
-uv sync --locked --extra dev                     # NOT --all-extras: that pulls torch
+uv sync --locked --extra dev --python "$PYV"    # NOT --all-extras: that pulls torch
 .venv/bin/python3 - <<'PY'
 import importlib.metadata as m
 for p in ("qdrant-client", "redis", "openai", "sqlalchemy", "httpx", "httpcore"):
