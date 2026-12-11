@@ -157,9 +157,10 @@ async def test_a_conflicting_index_is_reported_and_never_altered(
     name = await _make(client, created, "", indexes={"created_at": "keyword"})
     code, out = await _run(raw, name)
     assert code == 2 and "CONFLICT created_at: indexed as keyword, schema wants datetime" in out
-    code, _ = await _run(raw, name, "--apply")
+    code, out = await _run(raw, name, "--apply")
     have = await _have(client, name)
-    assert code == 0 and have["created_at"] == "keyword"  # untouched
+    assert code == 2 and "CONFLICTS left untouched (1)" in out
+    assert have["created_at"] == "keyword"  # untouched
     assert set(have) == MEMORY_FIELDS  # everything else was still created
 
 
@@ -190,9 +191,29 @@ async def test_the_app_helper_skips_existing_indexes_and_never_retypes_one(
     storage = QdrantStorage(
         host=url.hostname or "localhost", port=url.port or 6333, collection_name=name
     )
-    assert await storage.ensure_payload_indexes(MEMORY_PAYLOAD_SCHEMA) == []
+    assert await storage.ensure_payload_indexes(MEMORY_PAYLOAD_SCHEMA, wait=True) == []
     have = await _have(client, name)
     assert have["user_id"] == "integer" and set(have) == MEMORY_FIELDS
+    await storage.close()
+
+
+async def test_the_request_path_returns_at_once_and_qdrant_builds_the_indexes_anyway(
+    env: tuple[AsyncQdrantClient, str, list[str]],
+) -> None:
+    import asyncio
+
+    client, raw, created = env
+    name = await _make(client, created, "", points=50)
+    url = urlparse(raw)
+    storage = QdrantStorage(
+        host=url.hostname or "localhost", port=url.port or 6333, collection_name=name
+    )
+    assert await storage.ensure_payload_indexes(MEMORY_PAYLOAD_SCHEMA) == []  # wait=False
+    for _ in range(100):  # the build finishes in the background
+        if set(await _have(client, name)) == MEMORY_FIELDS:
+            break
+        await asyncio.sleep(0.1)
+    assert set(await _have(client, name)) == MEMORY_FIELDS
     await storage.close()
 
 

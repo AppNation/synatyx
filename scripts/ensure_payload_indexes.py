@@ -14,7 +14,8 @@ and left alone. Empty collections are skipped (they get their indexes on the fir
 write). Memory collections (ctx_<slug>, ctx_users) get MEMORY_PAYLOAD_SCHEMA;
 ctx_<slug>__index collections get INDEX_PAYLOAD_SCHEMA.
 
-Exit code: 0 done / nothing to do, 1 stopped on an error, 2 dry run found conflicts.
+Exit code: 0 done / nothing to do, 1 stopped on an error, 2 conflicts found (dry run or
+--apply): the rest is still created, the conflicting indexes are left untouched.
 Runbook: docs/notes/payload-index-backfill.md
 """
 from __future__ import annotations
@@ -133,8 +134,13 @@ async def run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        note = f" {conflicts} conflict(s) were left untouched." if conflicts else ""
-        print(f"\nDONE: {created} index(es) created across {total} collection(s).{note}")
+        print(f"\nDONE: {created} index(es) created across {total} collection(s).")
+        if conflicts:
+            print(f"CONFLICTS left untouched ({conflicts}): fix them by hand, then re-run:")
+            for p in plans:
+                for c in p.conflicts:
+                    print(f"  {p.name}.{c.field}: indexed as {c.have}, schema wants {c.want}")
+            return 2
         return 0
     finally:
         await client.close()

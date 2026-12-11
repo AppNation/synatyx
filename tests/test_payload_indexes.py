@@ -126,6 +126,51 @@ async def test_init_collection_logs_a_summary_and_does_not_crash(
     assert len(summary) == 1 and "created_at" in summary[0] and "is_pinned" in summary[0]
 
 
+async def test_the_request_path_does_not_wait_for_index_builds() -> None:
+    client = FakeClient({"ctx_p": (5, {})})
+    await _storage(client).ensure_payload_indexes(MEMORY_PAYLOAD_SCHEMA)
+    assert client.created and all(w is False for _, _, w in client.created)
+
+
+async def test_init_collection_on_a_write_does_not_wait_either() -> None:
+    client = FakeClient({"ctx_p": (0, {})})
+
+    async def exists(_: str) -> bool:
+        return True
+
+    client.collection_exists = exists  # type: ignore[attr-defined]
+    await _storage(client).init_collection()
+    assert client.created and all(w is False for _, _, w in client.created)
+
+
+async def test_first_touch_of_an_old_collection_does_not_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.project import ProjectManager
+
+    client = FakeClient({"ctx_old": (5, {})})
+
+    async def exists(_: str) -> bool:
+        return True
+
+    client.collection_exists = exists  # type: ignore[attr-defined]
+    monkeypatch.setattr("src.storage.qdrant.AsyncQdrantClient", lambda **_: client)
+    pm = ProjectManager(types.SimpleNamespace(), QdrantStorage())  # type: ignore[arg-type]
+    await pm.get_storage_for("old")
+    assert client.created and all(w is False for _, _, w in client.created)
+
+
+async def test_the_admin_script_path_waits_for_every_index() -> None:
+    client = FakeClient({"ctx_p": (5, {})})
+    plans = await pi.plan_all(client)  # type: ignore[arg-type]
+    await pi.apply_plans(client, plans, pause=0)  # type: ignore[arg-type]
+    assert client.created and all(w is True for _, _, w in client.created)
+    # and the storage helper waits when asked to
+    other = FakeClient({"ctx_q": (5, {})})
+    await _storage(other, "ctx_q").ensure_payload_indexes(MEMORY_PAYLOAD_SCHEMA, wait=True)
+    assert all(w is True for _, _, w in other.created)
+
+
 def test_the_memory_schema_has_the_new_indexes() -> None:
     assert MEM_TYPES["created_at"] == "datetime" and MEM_TYPES["importance"] == "float"
     assert MEM_TYPES["is_pinned"] == "bool"
@@ -293,6 +338,27 @@ def test_apply_exits_1_on_an_error_and_says_where(
     err = capsys.readouterr().err
     assert "STOPPED at ctx_b.is_pinned" in err and "boom on is_pinned" in err
     assert "1 of 2 collection(s) finished" in err
+
+
+def test_apply_with_a_conflict_creates_the_rest_lists_it_and_exits_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = FakeClient({"ctx_a": (7, {"created_at": "keyword"}), "ctx_b": (7, {})})
+    assert _run(monkeypatch, client, "--apply") == 2
+    out = capsys.readouterr().out
+    assert client.cols["ctx_a"]["schema"]["created_at"] == "keyword"  # untouched
+    assert set(client.cols["ctx_b"]["schema"]) == set(MEMORY_PAYLOAD_SCHEMA)  # rest created
+    tail = out.strip().splitlines()
+    assert "CONFLICTS left untouched (1)" in out
+    assert tail[-1].strip() == "ctx_a.created_at: indexed as keyword, schema wants datetime"
+
+
+def test_a_conflict_with_nothing_else_to_create_still_exits_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = FakeClient({"ctx_a": (7, {**MEM_TYPES, "created_at": "keyword"})})
+    assert _run(monkeypatch, client, "--apply") == 2
+    assert "CONFLICTS left untouched (1)" in capsys.readouterr().out
 
 
 def test_a_connection_error_exits_1(

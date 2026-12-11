@@ -20,6 +20,12 @@ Empty collections are skipped; they get the indexes on their first write.
 
 ## 0. Before you start
 
+When to run it: **before or after the deploy**. The new app code also creates the
+missing indexes the first time it touches an old collection, but with
+`wait=false`: the request does not wait, Qdrant builds the index in the
+background. So the backfill can safely run after the deploy as well. The script
+itself waits for each build (`wait=true`) and verifies it.
+
 1. **Take a snapshot** (Qdrant keeps working while it runs):
    ```bash
    # one collection
@@ -51,8 +57,13 @@ ctx_demo_empty: 0 points, skipped (indexes are created on its first write)
 DRY RUN: nothing changed. 26 index(es) would be created; re-run with --apply.
 ```
 
-Exit code `0` = fine, `2` = the dry run found **conflicts**, `1` = could not
-connect or another error.
+Exit codes (the same for the dry run and `--apply`):
+
+| Code | Meaning |
+|---|---|
+| `0` | fine / nothing to do / everything created |
+| `1` | stopped on an error (could not connect, or an index failed to create or verify) |
+| `2` | **conflicts** were found: the rest is still created under `--apply`, but the conflicting indexes are left untouched and listed in a closing `CONFLICTS left untouched` summary |
 
 A **CONFLICT** means a field is already indexed with a different type than the
 schema wants (for example `created_at` as `keyword`). The script never changes
@@ -88,8 +99,9 @@ docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py --ap
   already created are valid). Fix the cause and run the same command again: it
   only creates what is still missing.
 - `--timeout 600` is the per-call limit in seconds.
-- Exit code `0` = done (or nothing to do), `1` = stopped on an error. Conflicts
-  found during `--apply` are listed and left untouched.
+- Exit codes as in the table above. With conflicts it still creates everything
+  else, ends with a `CONFLICTS left untouched (N)` list and exits `2`, so a
+  conflict cannot be missed.
 
 ## 3. What to watch
 

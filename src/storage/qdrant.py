@@ -216,7 +216,9 @@ class QdrantStorage:
                 return empty
             raise
 
-    async def ensure_payload_indexes(self, schema: dict[str, Any]) -> list[IndexFailure]:
+    async def ensure_payload_indexes(
+        self, schema: dict[str, Any], wait: bool = False
+    ) -> list[IndexFailure]:
         """Create the payload indexes `schema` asks for that are missing.
 
         Values are a Qdrant field-schema string ("keyword", "integer", "bool",
@@ -229,6 +231,11 @@ class QdrantStorage:
         with another type is left alone with a warning. Anything else that raises
         is a real failure: it is logged at ERROR (collection, field, schema) and
         returned, and the remaining fields are still attempted. Never raises.
+
+        `wait=False` (the default, used on the request path: first touch of an old
+        collection, init_collection on a write) returns as soon as Qdrant accepts
+        the request and builds the index in the background, so a request never
+        waits for a build. The admin script (src/storage/payload_indexes.py) waits.
         """
         have: dict[str, str] = {}
         try:
@@ -257,6 +264,7 @@ class QdrantStorage:
                     collection_name=self._collection_name,
                     field_name=field,
                     field_schema=field_schema,
+                    wait=wait,
                 )
             except Exception as exc:
                 failure = IndexFailure(self._collection_name, field, want, str(exc) or repr(exc))
