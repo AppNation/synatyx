@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Dashboard `/overview` no longer does 7 exact counts per collection. An empty collection costs one cheap call; a non-empty one costs three (exact total, one facet on `memory_layer` for active and per-layer counts, pinned). A collection without a payload index falls back to per-layer counts alone. The response is cached for 60s (single-flight) and a dashboard pin, unpin, deprecate or restore invalidates it. `open_tasks` is now an exact count rather than capped at 200
+- Dashboard collection checks share one cached collection list (30s) instead of listing collections on every request; item detail and the graph fetch related and edge-endpoint items in one batched call instead of one call per id; the item filter/sort and the hygiene stale pass run off the event loop
 - Only writes create a Qdrant collection. A read, or a Postgres-only tool, with a `project` no longer creates `ctx_<slug>` (or the `__index` twin); a read of a missing collection returns what an empty one returns, and `context_retrieve`'s diagnostics say `no collection for project X; nothing stored yet`. A store into a collection deleted under the running server recreates it with its payload indexes instead of failing. Every tool and route that changes is listed in `docs/notes/no-create-on-read.md`
 - `docker-compose.yml` and `docker-compose.local.yml` pin Qdrant to `v1.17.1` (what production runs)
 - `context_list` returns every matching item, newest first. Qdrant scroll returns one page in point-id order, and the old code read only that page, so recent items were missing once a project grew past it. The storage layer now pages through all matches, sorts by `created_at` and then applies `limit`

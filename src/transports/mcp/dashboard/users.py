@@ -8,7 +8,7 @@ from starlette.responses import JSONResponse
 
 from src.models.memory_layer import MemoryLayer
 from src.transports.mcp.dashboard.common import (
-    _is_memory_collection,
+    _memory_collection_names,
     _storages,
 )
 
@@ -22,7 +22,7 @@ async def api_users(request: Request) -> JSONResponse:
     qdrant, _ = storages
 
     collection = request.query_params.get("collection", "")
-    valid = {n for n in await qdrant.get_all_collections() if _is_memory_collection(n)}
+    valid = await _memory_collection_names(request, qdrant)
     if collection not in valid:
         return JSONResponse({"error": f"unknown collection {collection!r}"}, status_code=400)
 

@@ -712,29 +712,84 @@ class QdrantStorage:
         )
         return 0 if result is None else int(result.count)
 
+    async def points_count(self) -> int:
+        """Cheap point count from collection info (no scan); 0 if the
+        collection does not exist."""
+        info = await self._read(
+            lambda: self._client.get_collection(self._collection_name), None
+        )
+        return int(info.points_count or 0) if info is not None else 0
+
+    async def facet_counts(
+        self, key: str, conditions: list[Any] | None = None, limit: int = 64
+    ) -> dict[str, int]:
+        """Exact per-value counts of a payload field in ONE call. Needs a
+        payload index on `key`: on a collection without one Qdrant raises (a
+        400), which propagates so the caller can fall back to counts."""
+        response = await self._read(
+            lambda: self._client.facet(
+                collection_name=self._collection_name,
+                key=key,
+                facet_filter=Filter(must=conditions) if conditions else None,
+                limit=limit,
+                exact=True,
+            ),
+            None,
+        )
+        if response is None:
+            return {}
+        return {str(h.value): int(h.count) for h in response.hits}
+
     async def collection_stats(self) -> dict[str, Any]:
         """Aggregate counts for the whole collection, no user filter — dashboard use.
 
-        Returns totals plus active-item counts per memory layer.
+        Returns totals plus active-item counts per memory layer. An empty (or
+        missing) collection costs one cheap call. A non-empty one costs three:
+        the exact total, ONE facet on memory_layer over non-deprecated points
+        (active = its sum), and the pinned count. If the facet fails (no
+        payload index on memory_layer) only this collection falls back to
+        per-layer counts.
         """
+        if await self.points_count() == 0:
+            return {
+                "total": 0, "active": 0, "deprecated": 0, "pinned": 0,
+                "by_layer": {layer.value: 0 for layer in MemoryLayer},
+            }
+
         not_deprecated = FieldCondition(key="is_deprecated", match=MatchValue(value=False))
-
-        async def _count(conditions: list[Any]) -> int:
-            return await self._count(Filter(must=conditions) if conditions else None)
-
-        total = await _count([])
-        active = await _count([not_deprecated])
-        pinned = await _count(
-            [not_deprecated, FieldCondition(key="is_pinned", match=MatchValue(value=True))]
-        )
-        by_layer: dict[str, int] = {}
-        for layer in MemoryLayer:
-            by_layer[layer.value] = await _count(
-                [
+        total = await self._count(None)
+        pinned = await self._count(
+            Filter(
+                must=[
                     not_deprecated,
-                    FieldCondition(key="memory_layer", match=MatchValue(value=layer.value)),
+                    FieldCondition(key="is_pinned", match=MatchValue(value=True)),
                 ]
             )
+        )
+        by_layer: dict[str, int]
+        try:
+            facet = await self.facet_counts("memory_layer", [not_deprecated])
+            by_layer = {layer.value: facet.get(layer.value, 0) for layer in MemoryLayer}
+            active = sum(facet.values())
+        except Exception:
+            import logging
+            logging.getLogger(__name__).info(
+                "facet unavailable on %s; falling back to per-layer counts",
+                self._collection_name,
+            )
+            active = await self._count(Filter(must=[not_deprecated]))
+            by_layer = {}
+            for layer in MemoryLayer:
+                by_layer[layer.value] = await self._count(
+                    Filter(
+                        must=[
+                            not_deprecated,
+                            FieldCondition(
+                                key="memory_layer", match=MatchValue(value=layer.value)
+                            ),
+                        ]
+                    )
+                )
 
         return {
             "total": total,

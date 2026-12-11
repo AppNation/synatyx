@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -10,8 +11,10 @@ from starlette.responses import JSONResponse
 from src.core.staleness import check_stale_files
 from src.models.memory_layer import MemoryLayer
 from src.transports.mcp.dashboard.common import (
-    _is_memory_collection,
+    _cache,
     _storages,
+    _uuid_ids,
+    _valid_collection,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,11 +72,6 @@ def _item_summary(p: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
     return out
 
 
-async def _valid_collection(qdrant: Any, collection: str) -> bool:
-    valid = {n for n in await qdrant.get_all_collections() if _is_memory_collection(n)}
-    return collection in valid
-
-
 async def _item_detail(
     qdrant: Any, postgres: Any, collection: str, p: dict[str, Any]
 ) -> dict[str, Any]:
@@ -94,19 +92,30 @@ async def _item_detail(
         }
     )
 
-    scoped = qdrant.scoped(collection)
+    edges = await postgres.relation_list_all(item_ids=[item_id], limit=200)
+    other_ids = [
+        e.target_item_id if e.source_item_id == item_id else e.source_item_id for e in edges
+    ]
+    # One batched fetch for every related id in this collection, then one for
+    # the rest in the shared L4 collection.
+    wanted = _uuid_ids(other_ids)
+    found: dict[str, dict[str, Any]] = {}
+    for record in await qdrant.scoped(collection).retrieve_points(wanted):
+        found[str(record.id)] = record.payload or {}
+    rest = [i for i in wanted if i not in found]
+    if rest and collection != "ctx_users":
+        for record in await qdrant.scoped("ctx_users").retrieve_points(rest):
+            found[str(record.id)] = record.payload or {}
+
     related = []
-    for edge in await postgres.relation_list_all(item_ids=[item_id], limit=200):
-        outgoing = edge.source_item_id == item_id
-        other_id = edge.target_item_id if outgoing else edge.source_item_id
-        other = await scoped.get_item(other_id)
-        if other is None and collection != "ctx_users":
-            other = await qdrant.scoped("ctx_users").get_item(other_id)
+    for edge, other_id in zip(edges, other_ids, strict=True):
+        canonical = _uuid_ids([other_id])
+        other = found.get(canonical[0]) if canonical else None
         related.append(
             {
                 "id": other_id,
                 "type": edge.relation_type,
-                "direction": "out" if outgoing else "in",
+                "direction": "out" if edge.source_item_id == item_id else "in",
                 "label": (other.get("content", "") if other else "")[:_LABEL_CHARS],
             }
         )
@@ -121,7 +130,7 @@ async def api_item_detail(request: Request) -> JSONResponse:
         return JSONResponse({"error": "server not ready"}, status_code=503)
     qdrant, postgres = storages
     collection = request.query_params.get("collection", "")
-    if not await _valid_collection(qdrant, collection):
+    if not await _valid_collection(request, collection, qdrant):
         return JSONResponse({"error": f"unknown collection {collection!r}"}, status_code=400)
     p = await qdrant.scoped(collection).get_item(request.path_params["id"])
     if p is None:
@@ -136,7 +145,7 @@ async def api_item_action(request: Request) -> JSONResponse:
         return JSONResponse({"error": "server not ready"}, status_code=503)
     qdrant, postgres = storages
     collection = request.query_params.get("collection", "")
-    if not await _valid_collection(qdrant, collection):
+    if not await _valid_collection(request, collection, qdrant):
         return JSONResponse({"error": f"unknown collection {collection!r}"}, status_code=400)
     action = request.path_params["action"]
     if action not in _ACTIONS:
@@ -162,6 +171,7 @@ async def api_item_action(request: Request) -> JSONResponse:
             reason = body["reason"] or None
         await store.deprecate(item_id, reason)
 
+    _cache(request).invalidate("overview")  # counts (pinned/active/deprecated) changed
     updated = await store.get_item(item_id)
     assert updated is not None
     return JSONResponse(await _item_detail(qdrant, postgres, collection, updated))
@@ -177,7 +187,7 @@ async def api_items(request: Request) -> JSONResponse:
     params = request.query_params
 
     collection = params.get("collection", "")
-    if not await _valid_collection(qdrant, collection):
+    if not await _valid_collection(request, collection, qdrant):
         return JSONResponse({"error": f"unknown collection {collection!r}"}, status_code=400)
 
     layer_raw = params.get("layer") or None
@@ -224,37 +234,41 @@ async def api_items(request: Request) -> JSONResponse:
     )
     capped = len(payloads) >= _SCAN_CAP
 
-    def keep(p: dict[str, Any]) -> bool:
-        if user_filter and p.get("user_id") != user_filter:
-            return False
-        meta = _meta(p)
-        if q and q not in (p.get("content") or "").lower():
-            return False
-        if origin and meta.get("origin") != origin:
-            return False
-        if type_filter and (meta.get("type") or p.get("type")) != type_filter:
-            return False
-        if bounds:
-            created = _parse_ts(p.get("created_at") or "")
-            if created is None:
+    def filter_and_sort(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        def keep(p: dict[str, Any]) -> bool:
+            if user_filter and p.get("user_id") != user_filter:
                 return False
-            if "from" in bounds and created < bounds["from"]:
+            meta = _meta(p)
+            if q and q not in (p.get("content") or "").lower():
                 return False
-            if "to" in bounds and created > bounds["to"]:
+            if origin and meta.get("origin") != origin:
                 return False
-        if stale_raw in ("true", "false"):
-            if bool(_stale_files(p)) != (stale_raw == "true"):
+            if type_filter and (meta.get("type") or p.get("type")) != type_filter:
                 return False
-        return True
+            if bounds:
+                created = _parse_ts(p.get("created_at") or "")
+                if created is None:
+                    return False
+                if "from" in bounds and created < bounds["from"]:
+                    return False
+                if "to" in bounds and created > bounds["to"]:
+                    return False
+            if stale_raw in ("true", "false"):
+                if bool(_stale_files(p)) != (stale_raw == "true"):
+                    return False
+            return True
 
-    payloads = [p for p in payloads if keep(p)]
+        payloads = [p for p in payloads if keep(p)]
 
-    def sort_key(p: dict[str, Any]) -> Any:
-        if sort_field == "importance":
-            return p.get("importance") or 0.0
-        return p.get("created_at") or ""
+        def sort_key(p: dict[str, Any]) -> Any:
+            if sort_field == "importance":
+                return p.get("importance") or 0.0
+            return p.get("created_at") or ""
 
-    payloads.sort(key=sort_key, reverse=descending)
+        payloads.sort(key=sort_key, reverse=descending)
+        return payloads
+
+    payloads = await asyncio.to_thread(filter_and_sort, payloads)
     total = len(payloads)
 
     items = []

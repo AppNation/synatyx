@@ -41,6 +41,10 @@ class FakeClient:
         if not self.exists:
             raise _http(404, NO_COLLECTION)
 
+    async def get_collection(self, name: str) -> Any:
+        self._need("get_collection")
+        return types.SimpleNamespace(points_count=0)
+
     async def collection_exists(self, name: str) -> bool:
         return self.exists
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import types
 import uuid
 from typing import Any
 
@@ -17,8 +18,31 @@ def _id(n: int) -> str:
 class FakeStore:
     """One collection; the get_item/set_pinned/... contract of QdrantStorage."""
 
-    def __init__(self, items: dict[str, dict[str, Any]]) -> None:
+    def __init__(
+        self, items: dict[str, dict[str, Any]],
+        calls: list[tuple[str, int]] | None = None, name: str = "",
+    ) -> None:
         self.items = items
+        self.calls = calls if calls is not None else []
+        self.name = name
+
+    async def collection_stats(self) -> dict[str, Any]:
+        active = [p for p in self.items.values() if not p.get("is_deprecated")]
+        return {
+            "total": len(self.items), "active": len(active),
+            "deprecated": len(self.items) - len(active),
+            "pinned": sum(1 for p in active if p.get("is_pinned")),
+            "by_layer": {},
+        }
+
+    async def retrieve_points(self, ids: list[str], **_: Any) -> list[Any]:
+        if not ids:  # like QdrantStorage.retrieve_points: no round trip for nothing
+            return []
+        self.calls.append((self.name, len(ids)))
+        return [
+            types.SimpleNamespace(id=i, payload=dict(self.items[i]))
+            for i in ids if i in self.items
+        ]
 
     async def get_item(self, item_id: str) -> dict[str, Any] | None:
         p = self.items.get(item_id)
@@ -55,17 +79,21 @@ class FakeStore:
 class FakeQdrant:
     def __init__(self, collections: dict[str, dict[str, dict[str, Any]]]) -> None:
         self.collections = collections
+        self.retrieve_calls: list[tuple[str, int]] = []
 
     async def get_all_collections(self) -> list[str]:
         return list(self.collections) + ["other_thing"]
 
     def scoped(self, name: str) -> FakeStore:
-        return FakeStore(self.collections.setdefault(name, {}))
+        return FakeStore(self.collections.setdefault(name, {}), self.retrieve_calls, name)
 
 
 class FakePostgres:
     def __init__(self, relations: list[MemoryRelation]) -> None:
         self.relations = relations
+
+    async def task_count(self, statuses: Any = None, **_: Any) -> int:
+        return 0
 
     async def relation_list_all(
         self, item_ids: list[str], limit: int = 500
@@ -279,3 +307,48 @@ def test_list_bad_params() -> None:
         res = client.get("/dashboard/api/items", params={"collection": "ctx_synatyx", **params})
         assert res.status_code == 400, params
     assert client.get("/dashboard/api/items", params={"collection": "nope"}).status_code == 400
+
+
+def test_detail_fetches_related_in_two_batched_calls_not_per_id() -> None:
+    client, _ = _client()
+    qdrant = client.app.state.qdrant  # type: ignore[attr-defined]
+    client.get(f"/dashboard/api/items/{_id(1)}", params={"collection": "ctx_synatyx"})
+    # 4 related ids (2, 3, 9, 77): one call for the collection, one for the L4 remainder
+    assert qdrant.retrieve_calls == [("ctx_synatyx", 4), ("ctx_users", 2)]
+
+
+def test_detail_in_ctx_users_never_fetches_users_twice() -> None:
+    client, _ = _client()
+    qdrant = client.app.state.qdrant  # type: ignore[attr-defined]
+    client.get(f"/dashboard/api/items/{_id(9)}", params={"collection": "ctx_users"})
+    assert all(name == "ctx_users" for name, _ in qdrant.retrieve_calls)
+    assert len(qdrant.retrieve_calls) <= 1
+
+
+def test_graph_hydrates_outside_endpoints_in_one_batched_call() -> None:
+    client, cols = _client()
+    # u1 items are scanned; b, the L4 item and a dangling id are endpoints outside that set
+    qdrant = client.app.state.qdrant  # type: ignore[attr-defined]
+    res = client.get("/dashboard/api/graph", params={"collection": "ctx_synatyx", "user": "u1"})
+    assert res.status_code == 200
+    assert len(qdrant.retrieve_calls) == 1  # one retrieve for ALL missing endpoints
+    name, n = qdrant.retrieve_calls[0]
+    assert name == "ctx_synatyx" and n == 3
+    ids = {x["id"] for x in res.json()["nodes"]}
+    assert len(ids) == len(res.json()["nodes"])  # no duplicates
+
+
+def test_item_action_invalidates_the_cached_overview() -> None:
+    client, _ = _client()
+    first = client.get("/dashboard/api/overview").json()
+    pinned = {c["collection"]: c["pinned"] for c in first["collections"]}["ctx_synatyx"]
+    assert client.get("/dashboard/api/overview").json() == first  # cached
+
+    client.post(f"/dashboard/api/items/{_id(2)}/pin", params={"collection": "ctx_synatyx"})
+    after = client.get("/dashboard/api/overview").json()
+    assert {c["collection"]: c["pinned"] for c in after["collections"]}["ctx_synatyx"] == pinned + 1
+
+    client.post(f"/dashboard/api/items/{_id(2)}/deprecate", params={"collection": "ctx_synatyx"})
+    again = client.get("/dashboard/api/overview").json()
+    row = {c["collection"]: c for c in again["collections"]}["ctx_synatyx"]
+    assert row["pinned"] == pinned and row["deprecated"] == 2

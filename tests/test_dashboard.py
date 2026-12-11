@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import types
 from typing import Any
 
 from starlette.applications import Starlette
@@ -73,6 +74,12 @@ class FakeQdrant:
         if memory_layer:
             items = [i for i in items if i.get("memory_layer") == memory_layer.value]
         return items[:limit], None
+
+    async def retrieve_points(self, ids: list[str], **_: Any) -> list[Any]:
+        found = [
+            p for p in self._collections.get(self._scope, []) if p.get("_id") in ids
+        ]
+        return [types.SimpleNamespace(id=p["_id"], payload=dict(p)) for p in found]
 
     async def get_by_id(self, item_id: str) -> ContextItem | None:
         for p in self._collections[self._scope]:

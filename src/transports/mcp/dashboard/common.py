@@ -5,6 +5,8 @@ from typing import Any
 
 from starlette.requests import Request
 
+from src.transports.mcp.dashboard.cache import TTLCache
+
 # Collections that hold memories. ctx_users is the shared L4 collection; every
 # other ctx_* collection is one project.
 _COLLECTION_PREFIX = "ctx_"
@@ -27,3 +29,48 @@ def _storages(request: Request) -> tuple[Any, Any] | None:
 
 def _iso(ts: datetime | None) -> str | None:
     return ts.isoformat() if ts else None
+
+
+COLLECTIONS_TTL = 30.0
+_COLLECTIONS_KEY = "collections"
+
+
+def _cache(request: Request) -> TTLCache:
+    """The app's dashboard cache (created on first use, one per app)."""
+    state = request.app.state
+    cache = getattr(state, "dashboard_cache", None)
+    if cache is None:
+        cache = state.dashboard_cache = TTLCache()
+    return cache
+
+
+async def _memory_collection_names(request: Request, qdrant: Any = None) -> set[str]:
+    """Names of the memory collections, cached 30s and shared by every handler
+    (single-flight, so a burst of requests lists collections once)."""
+    qdrant = qdrant if qdrant is not None else request.app.state.qdrant
+
+    async def load() -> set[str]:
+        return {n for n in await qdrant.get_all_collections() if _is_memory_collection(n)}
+
+    result: set[str] = await _cache(request).get_or_compute(
+        _COLLECTIONS_KEY, COLLECTIONS_TTL, load
+    )
+    return result
+
+
+async def _valid_collection(request: Request, collection: str, qdrant: Any = None) -> bool:
+    return collection in await _memory_collection_names(request, qdrant)
+
+
+def _uuid_ids(ids: list[str]) -> list[str]:
+    """Canonical, de-duplicated point ids; anything that is not a UUID is
+    dropped (such an id can never be a stored point)."""
+    import uuid
+
+    out: dict[str, None] = {}
+    for raw in ids:
+        try:
+            out[str(uuid.UUID(raw))] = None
+        except ValueError:
+            continue
+    return list(out)
