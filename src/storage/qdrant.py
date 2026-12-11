@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import random
+import sys
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC
 from typing import Any, NamedTuple, TypeVar
 
+import httpcore
+import httpx
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
@@ -29,6 +34,15 @@ VECTOR_SIZE = 1536  # OpenAI ada-002 / sentence-transformers default
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
+# A pooled keep-alive connection the far end already closed fails the next
+# request without it ever reaching Qdrant. Idempotent calls get ONE retry
+# after a short jittered pause; see QdrantStorage._retrying.
+_RETRY_PAUSE_S = (0.05, 0.2)
+# httpx keeps idle connections 5 s by default, which is about when servers and
+# proxies drop them; expire ours first.
+_KEEPALIVE_EXPIRY_S = 4.0
+_LOCAL_HOSTS = ("localhost", "127.0.0.1")  # qdrant_client already disables keep-alive for these
 
 # Payload indexes on every memory collection (ctx_<slug>, ctx_users): the
 # fields every hot filter uses.
@@ -88,6 +102,54 @@ def is_missing_collection(exc: BaseException) -> bool:
     return "collection" in body and ("doesn't exist" in body or "not found" in body)
 
 
+def _error_chain(exc: BaseException) -> Iterator[BaseException]:
+    """exc and everything under it: __cause__, __context__ and the `source` that
+    qdrant_client's ResponseHandlingException keeps (it wraps httpx errors)."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        e = stack.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        yield e
+        for nxt in (e.__cause__, e.__context__, getattr(e, "source", None)):
+            if isinstance(nxt, BaseException):
+                stack.append(nxt)
+
+
+def transient_error_name(exc: BaseException) -> str | None:
+    """Name of the transient cause inside `exc`, or None if it must not be retried.
+
+    Retryable: the connection was dropped before any response (RemoteProtocolError),
+    the request never left (ConnectError), or an HTTP 408. Never retryable, whatever
+    else is in the chain: any timeout (a Read/WriteTimeout request may have been
+    processed), any other 4xx, any 5xx.
+    """
+    chain = list(_error_chain(exc))
+    if any(isinstance(e, httpx.TimeoutException | httpcore.TimeoutException) for e in chain):
+        return None
+    for e in chain:
+        if isinstance(
+            e,
+            httpx.RemoteProtocolError | httpx.ConnectError
+            | httpcore.RemoteProtocolError | httpcore.ConnectError,
+        ):
+            return type(e).__name__
+        if isinstance(e, UnexpectedResponse) and e.status_code == 408:
+            return "HTTP408"
+    return None
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    return transient_error_name(exc) is not None
+
+
+def _op_name(depth: int = 2) -> str:
+    """Name of the QdrantStorage method that called a wrapper, for log lines."""
+    return sys._getframe(depth).f_code.co_name.lstrip("_")
+
+
 class QdrantStorage:
     def __init__(
         self,
@@ -98,7 +160,16 @@ class QdrantStorage:
         self._host = host
         self._port = port
         self._collection_name = collection_name
-        self._client = AsyncQdrantClient(host=host, port=port)
+        # Off localhost the default pool is httpx's (100 connections, 20 kept alive);
+        # keep that, but expire idle connections before the far end drops them.
+        limits = (
+            None if host in _LOCAL_HOSTS
+            else httpx.Limits(
+                max_connections=100, max_keepalive_connections=20,
+                keepalive_expiry=_KEEPALIVE_EXPIRY_S,
+            )
+        )
+        self._client = AsyncQdrantClient(host=host, port=port, limits=limits)
         self._payload_schema: dict[str, Any] | None = None
 
     @property
@@ -162,7 +233,11 @@ class QdrantStorage:
 
     async def collection_exists(self) -> bool:
         """Read-only existence check (never creates)."""
-        return bool(await self._client.collection_exists(self._collection_name))
+        return bool(
+            await self._retrying(
+                lambda: self._client.collection_exists(self._collection_name), "collection_exists"
+            )
+        )
 
     async def init_collection(self) -> None:
         """Create the collection if it doesn't exist, with keyword indexes on
@@ -188,16 +263,46 @@ class QdrantStorage:
                 self._collection_name, len(failures), ", ".join(f.field for f in failures),
             )
 
-    async def _write(self, op: Callable[[], Awaitable[T]]) -> T:
-        """Run a write; if the collection was deleted under a running server,
-        recreate it (with its payload indexes) and retry once."""
+    async def _retrying(self, op: Callable[[], Awaitable[T]], name: str) -> T:
+        """Run `op`; on a transient connection error (see transient_error_name)
+        pause 50-200 ms and run it ONCE more. Never loops. Only for calls that
+        are safe to repeat: reads and by-id upserts."""
         try:
             return await op()
+        except Exception as exc:
+            cause = transient_error_name(exc)
+            if cause is None:
+                raise
+        logger.warning(
+            "qdrant transient retry: collection=%s op=%s error=%s",
+            self._collection_name, name, cause,
+        )
+        await asyncio.sleep(random.uniform(*_RETRY_PAUSE_S))
+        try:
+            result = await op()
+        except Exception as exc:
+            logger.warning(
+                "qdrant transient retry failed: collection=%s op=%s error=%s",
+                self._collection_name, name, transient_error_name(exc) or type(exc).__name__,
+            )
+            raise
+        logger.info(
+            "qdrant transient retry succeeded: collection=%s op=%s", self._collection_name, name
+        )
+        return result
+
+    async def _write(self, op: Callable[[], Awaitable[T]]) -> T:
+        """Run an idempotent by-id write (one transient retry); if the collection
+        was deleted under a running server, recreate it (with its payload
+        indexes) and run it again."""
+        name = _op_name()
+        try:
+            return await self._retrying(op, name)
         except Exception as exc:
             if not is_missing_collection(exc):
                 raise
             await self.init_collection()
-            return await op()
+            return await self._retrying(op, name)
 
     async def _scroll(self, **kwargs: Any) -> tuple[list[Any], Any]:
         """One scroll page; a missing collection scrolls as empty."""
@@ -208,7 +313,18 @@ class QdrantStorage:
         return ([], None) if page is None else (list(page[0]), page[1])
 
     async def _read(self, op: Callable[[], Awaitable[T]], empty: T) -> T:
-        """Run a read; a missing collection reads as empty. Never creates."""
+        """Run a read (one transient retry); a missing collection reads as empty.
+        Never creates."""
+        try:
+            return await self._retrying(op, _op_name())
+        except Exception as exc:
+            if is_missing_collection(exc):
+                return empty
+            raise
+
+    async def _mutate(self, op: Callable[[], Awaitable[T]], empty: T) -> T:
+        """Run a delete or payload mutation: a missing collection is a no-op, and
+        a failure is NEVER retried (a repeated mutation is not known to be safe)."""
         try:
             return await op()
         except Exception as exc:
@@ -307,7 +423,7 @@ class QdrantStorage:
     async def set_payload(self, payload: dict[str, Any], ids: list[str]) -> None:
         """Merge payload keys into existing points by id (no vector change)."""
         if ids:
-            await self._read(
+            await self._mutate(
                 lambda: self._client.set_payload(
                     collection_name=self._collection_name,
                     payload=payload,
@@ -317,7 +433,7 @@ class QdrantStorage:
             )
 
     async def delete_by_conditions(self, conditions: list[Any]) -> None:
-        await self._read(
+        await self._mutate(
             lambda: self._client.delete(
                 collection_name=self._collection_name,
                 points_selector=Filter(must=conditions),
@@ -556,7 +672,7 @@ class QdrantStorage:
 
     async def delete(self, item_id: str) -> None:
         """Delete a single point by ID."""
-        await self._read(
+        await self._mutate(
             lambda: self._client.delete(
                 collection_name=self._collection_name,
                 points_selector=[str(uuid.UUID(item_id))],
@@ -566,7 +682,7 @@ class QdrantStorage:
 
     async def delete_by_user(self, user_id: str) -> None:
         """Delete all points belonging to a user."""
-        await self._read(
+        await self._mutate(
             lambda: self._client.delete(
                 collection_name=self._collection_name,
                 points_selector=Filter(
@@ -600,7 +716,7 @@ class QdrantStorage:
         }
         if reason:
             payload["deprecated_reason"] = reason
-        await self._read(
+        await self._mutate(
             lambda: self._client.set_payload(
                 collection_name=self._collection_name,
                 payload=payload,
@@ -627,7 +743,7 @@ class QdrantStorage:
 
     async def set_pinned(self, item_id: str, pinned: bool) -> None:
         """Pin or unpin a point by updating its payload in place."""
-        await self._read(
+        await self._mutate(
             lambda: self._client.set_payload(
                 collection_name=self._collection_name,
                 payload={"is_pinned": pinned},
@@ -639,7 +755,7 @@ class QdrantStorage:
     async def undeprecate(self, item_id: str) -> None:
         """Clear deprecation: is_deprecated false, deprecated_at/reason removed."""
         point: list[Any] = [str(uuid.UUID(item_id))]
-        await self._read(
+        await self._mutate(
             lambda: self._client.set_payload(
                 collection_name=self._collection_name,
                 payload={"is_deprecated": False},
@@ -647,7 +763,7 @@ class QdrantStorage:
             ),
             None,
         )
-        await self._read(
+        await self._mutate(
             lambda: self._client.delete_payload(
                 collection_name=self._collection_name,
                 keys=["deprecated_at", "deprecated_reason"],
@@ -705,7 +821,7 @@ class QdrantStorage:
 
     async def hard_delete(self, item_id: str) -> None:
         """Permanently remove a point from the collection."""
-        await self._read(
+        await self._mutate(
             lambda: self._client.delete(
                 collection_name=self._collection_name,
                 points_selector=[str(uuid.UUID(item_id))],
@@ -715,7 +831,9 @@ class QdrantStorage:
 
     async def get_all_collections(self) -> list[str]:
         """Return all collection names — used by GC to iterate over all projects."""
-        collections = await self._client.get_collections()
+        collections = await self._retrying(
+            lambda: self._client.get_collections(), "get_all_collections"
+        )
         return [c.name for c in collections.collections]
 
     async def list_items(
