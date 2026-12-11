@@ -75,6 +75,24 @@ class FakeQdrant:
             items = [i for i in items if i.get("memory_layer") == memory_layer.value]
         return items[:limit], None
 
+    def _matching(self, conditions: list[Any] | None) -> list[dict[str, Any]]:
+        return [
+            i
+            for i in self._collections[self._scope]
+            if all(i.get(c.key) == c.match.value for c in conditions or [])
+        ]
+
+    async def points_count(self) -> int:
+        return len(self._collections[self._scope])
+
+    async def facet_counts(
+        self, key: str, conditions: list[Any] | None = None, limit: int = 64
+    ) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for i in self._matching(conditions):
+            counts[i[key]] = counts.get(i[key], 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: -kv[1])[:limit])
+
     async def retrieve_points(self, ids: list[str], **_: Any) -> list[Any]:
         found = [
             p for p in self._collections.get(self._scope, []) if p.get("_id") in ids

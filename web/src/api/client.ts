@@ -31,6 +31,7 @@ import type {
   TasksResponse,
   Usage,
   UserStats,
+  AllUsers,
 } from "./types";
 
 export const MOCK_ALL = import.meta.env.VITE_MOCK_ALL === "1";
@@ -279,6 +280,22 @@ export const api = {
     if (action === "deprecate") x.is_deprecated = true;
     if (action === "restore") x.is_deprecated = false;
     return api.item(id, collection);
+  },
+
+  /** Users across all memory collections in one request, most memories first. */
+  async allUsers(signal?: AbortSignal): Promise<AllUsers> {
+    if (!MOCK_ALL) return request("/users", { signal });
+    const totals = new Map<string, { total: number; cols: Set<string> }>();
+    mockStore().items.forEach((x) => {
+      const t = totals.get(x.user_id ?? "(unknown)") ?? { total: 0, cols: new Set<string>() };
+      t.total++;
+      t.cols.add(x.project ?? "");
+      totals.set(x.user_id ?? "(unknown)", t);
+    });
+    const users = [...totals.entries()]
+      .map(([user_id, t]) => ({ user_id, total: t.total, collections: t.cols.size }))
+      .sort((a, b) => b.total - a.total || a.user_id.localeCompare(b.user_id));
+    return delay({ count: users.length, users, approximate_collections: [] }, signal);
   },
 
   async users(collection: string, signal?: AbortSignal): Promise<{ users: UserStats[] }> {

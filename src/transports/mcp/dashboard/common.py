@@ -59,6 +59,13 @@ async def _memory_collection_names(request: Request, qdrant: Any = None) -> set[
 
 
 async def _valid_collection(request: Request, collection: str, qdrant: Any = None) -> bool:
+    """Is `collection` a memory collection? On a miss the cached list is dropped
+    and read once more, so a collection created in the last 30s is not a 400.
+    One refresh per miss; the cache's single-flight shares it between callers
+    that miss at the same moment."""
+    if collection in await _memory_collection_names(request, qdrant):
+        return True
+    _cache(request).invalidate(_COLLECTIONS_KEY)
     return collection in await _memory_collection_names(request, qdrant)
 
 

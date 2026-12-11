@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { api, collectionFor, isAbortError } from "../api/client";
+import { api, collectionFor } from "../api/client";
 import type { Brief, Overview } from "../api/types";
 import { ago } from "../lib/format";
 import { scoped, useScope } from "../lib/scope";
@@ -115,12 +115,10 @@ export function Topbar({ overview, theme, onTheme, onPalette }: { overview?: Ove
   const { bump, syncedAt } = useContext(RefreshContext);
   const projects = projectsOf(overview);
   const [wantUsers, setWantUsers] = useState(false);
-  // users across project collections; fetched only when the switcher opens
+  // users across all collections: one request (the server aggregates), fetched only when the switcher opens
   const usersApi = useApi(wantUsers && overview ? `users:${projects.join(",")}` : null, async (signal) => {
-    const lists = await Promise.all([...projects, "users"].map((p) => api.users(collectionFor(p), signal).catch((e: unknown) => { if (isAbortError(e)) throw e; return { users: [] }; })));
-    const totals = new Map<string, number>();
-    lists.flatMap((l) => l.users).forEach((u) => totals.set(u.user_id, (totals.get(u.user_id) ?? 0) + u.total));
-    return [...totals.entries()].sort((a, b) => b[1] - a[1]);
+    const res = await api.allUsers(signal);
+    return res.users.map((u): [string, number] => [u.user_id, u.total]);
   });
   const nav = NAV.find((n) => (n.path === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.path)));
   const [, force] = useState(0);

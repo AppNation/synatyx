@@ -14,6 +14,7 @@ const overview = {
 const fixtures: Record<string, unknown> = {
   "/overview": overview,
   "/briefs": { briefs: [{ id: "b1", slug: "x", title: "Fix the thing", project: "synatyx", assignee: "w2", status: "blocked", version: 1, user_id: "tom", updated_at: "2026-10-19T10:00:00Z", last_report: { text: "waiting on #22", agent: "w2", at: "2026-10-19T10:00:00Z" } }] },
+  "/users": { count: 2, users: [{ user_id: "tanertombas", total: 9, collections: 2 }, { user_id: "tombastaner", total: 4, collections: 1 }], approximate_collections: [] },
   "/tasks": { count: 0, total: 0, offset: 0, tasks: [], counts: { by_status: {} }, assignees: [] },
   "/usage": { days: 30, totals: { calls: 1, input_tokens: 1, output_tokens: 1, embedding_tokens: 1000, embedding_cost_usd: 0.02 }, by_tool: [], by_project: [], by_day: [] },
   "/skills": { skills: [] },
@@ -87,6 +88,19 @@ describe("App", () => {
     expect(await screen.findByText("Fix the thing")).toBeInTheDocument();
     expect(calls("/overview")).toBe(1);
     expect(calls("/briefs")).toBe(1);
+  });
+
+  it("fills the user switcher with ONE request, however many collections there are", async () => {
+    sessionStorage.setItem("synatyx_admin_key", "k");
+    render(<App />);
+    const sw = await screen.findByTestId("user-switcher");
+    expect(calls("/users")).toBe(0); // lazy: nothing until the switcher opens
+    await userEvent.click(within(sw).getByRole("button"));
+    const opts = await within(sw).findAllByRole("option");
+    expect(opts.map((o) => o.textContent)).toEqual([expect.stringMatching(/All users/), expect.stringMatching(/tanertombas/), expect.stringMatching(/tombastaner/)]);
+    expect(calls("/users")).toBe(1);
+    const [url] = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.find(([u]) => String(u).includes("/users")) as [string];
+    expect(new URL(url, "http://x").searchParams.has("collection")).toBe(false); // no per-collection calls
   });
 
   it("returns to the key screen when the server rejects the key", async () => {

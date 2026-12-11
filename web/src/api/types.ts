@@ -156,8 +156,18 @@ export interface UserStats {
   active: number;
   deprecated: number;
   pinned: number;
-  by_layer: ByLayer;
+  /** Absent when the collection has more than 20 users (see by_layer_omitted). */
+  by_layer?: ByLayer;
+  /** Null until the server has a created_at index. */
   last_created_at: string | null;
+}
+
+/** GET /users without a collection: users across every non-empty memory collection. */
+export interface AllUsers {
+  count: number;
+  users: { user_id: string; total: number; collections: number; approximate?: boolean }[];
+  /** Collections whose counts came from a capped scroll. */
+  approximate_collections: string[];
 }
 
 // ── graph ───────────────────────────────────────────────────────
