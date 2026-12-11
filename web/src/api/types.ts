@@ -197,6 +197,30 @@ export interface Task {
   created_at: string | null;
   updated_at?: string | null;
 }
+/** GET /tasks query: everything is filtered, sorted and paged on the server. */
+export interface TasksQuery {
+  /** One or more statuses; omit (or "all") for every status. */
+  status?: readonly TaskStatus[] | "all";
+  priority?: Priority;
+  /** An assignee, or "__unassigned__" for tasks with none. */
+  assignee?: string;
+  project?: string;
+  user?: string;
+  sort?: "-created_at" | "-updated_at";
+  offset?: number;
+  limit?: number;
+}
+export interface TasksResponse {
+  /** Rows on this page. */
+  count: number;
+  /** Rows matching the whole filter. */
+  total: number;
+  offset: number;
+  tasks: Task[];
+  /** Per status in the project/user/priority/assignee scope; the status filter is not applied. */
+  counts: { by_status: Partial<Record<TaskStatus, number>> };
+  assignees: string[];
+}
 /** PATCH /tasks/{id}; user is the task's owner (user_id from the list). */
 export interface TaskPatch {
   user: string;

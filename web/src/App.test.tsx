@@ -14,7 +14,7 @@ const overview = {
 const fixtures: Record<string, unknown> = {
   "/overview": overview,
   "/briefs": { briefs: [{ id: "b1", slug: "x", title: "Fix the thing", project: "synatyx", assignee: "w2", status: "blocked", version: 1, user_id: "tom", updated_at: "2026-10-19T10:00:00Z", last_report: { text: "waiting on #22", agent: "w2", at: "2026-10-19T10:00:00Z" } }] },
-  "/tasks": { tasks: [] },
+  "/tasks": { count: 0, total: 0, offset: 0, tasks: [], counts: { by_status: {} }, assignees: [] },
   "/usage": { days: 30, totals: { calls: 1, input_tokens: 1, output_tokens: 1, embedding_tokens: 1000, embedding_cost_usd: 0.02 }, by_tool: [], by_project: [], by_day: [] },
   "/skills": { skills: [] },
   "/hygiene": { collection: "ctx_synatyx", generated_at: "", expiring_7d: 0, deprecated: 0, pending_hard_delete: 0, protected: 0, duplicates: [], stale: [] },

@@ -27,6 +27,7 @@ from src.transports.mcp.dashboard import (
     api_users,
     dashboard_page,
 )
+from tests.fake_tasks import TaskQueryFake
 
 
 class FakeQdrant:
@@ -90,7 +91,10 @@ class FakeQdrant:
         return None
 
 
-class FakePostgres:
+class FakePostgres(TaskQueryFake):
+    def _all_tasks(self) -> list[Task]:
+        return self._tasks
+
     def __init__(
         self,
         tasks: list[Task],

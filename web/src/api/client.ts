@@ -27,6 +27,8 @@ import type {
   Task,
   TaskPatch,
   TaskStatus,
+  TasksQuery,
+  TasksResponse,
   Usage,
   UserStats,
 } from "./types";
@@ -170,6 +172,30 @@ export function filterSortPage(rows: (MemoryItem & { possibly_stale?: boolean })
   return { total: xs.length, items: xs.slice(offset, offset + (q.limit ?? 25)) };
 }
 
+/** The server's GET /tasks, over the mock store (exported for tests). */
+export function queryTasks(all: Task[], q: TasksQuery): TasksResponse {
+  const scope = all.filter(
+    (t) =>
+      (!q.priority || t.priority === q.priority) &&
+      (!q.project || t.project === q.project) &&
+      (!q.user || t.user_id === q.user) &&
+      (!q.assignee || (q.assignee === "__unassigned__" ? !t.assignee : t.assignee === q.assignee)),
+  );
+  const statuses = q.status === undefined || q.status === "all" ? null : q.status;
+  const hits = scope.filter((t) => !statuses || statuses.includes(t.status));
+  const key = q.sort === "-updated_at" ? "updated_at" : "created_at";
+  hits.sort((a, b) => (b[key] ?? "").localeCompare(a[key] ?? "") || a.id.localeCompare(b.id));
+  const offset = Math.max(0, q.offset ?? 0);
+  const page = hits.slice(offset, offset + Math.min(Math.max(1, q.limit ?? 50), 200));
+  const by_status: Partial<Record<TaskStatus, number>> = {};
+  scope.forEach((t) => (by_status[t.status] = (by_status[t.status] ?? 0) + 1));
+  const scoped = all.filter((t) => (!q.project || t.project === q.project) && (!q.user || t.user_id === q.user));
+  return {
+    count: page.length, total: hits.length, offset, tasks: page, counts: { by_status },
+    assignees: [...new Set(scoped.map((t) => t.assignee).filter((a): a is string => !!a))].sort().slice(0, 200),
+  };
+}
+
 // ── endpoints ───────────────────────────────────────────────────
 export const api = {
   async overview(signal?: AbortSignal): Promise<Overview> {
@@ -282,9 +308,16 @@ export const api = {
     return res;
   },
 
-  async tasks(status?: TaskStatus | "all", signal?: AbortSignal): Promise<{ tasks: Task[] }> {
-    if (!MOCK_ALL) return request("/tasks", { query: { status: status ?? "all" }, signal });
-    return delay({ tasks: mockStore().tasks.filter((t) => !status || status === "all" || t.status === status) }, signal);
+  /** Filtered, sorted, paged tasks plus exact totals and per-status counts. */
+  async tasks(q: TasksQuery = {}, signal?: AbortSignal): Promise<TasksResponse> {
+    if (!MOCK_ALL) {
+      const status = q.status === undefined || q.status === "all" ? undefined : q.status.join(",");
+      return request("/tasks", {
+        query: { status, priority: q.priority, assignee: q.assignee, project: q.project, user: q.user, sort: q.sort, offset: q.offset, limit: q.limit },
+        signal,
+      });
+    }
+    return delay(queryTasks(mockStore().tasks, q), signal);
   },
 
   /** PATCH a task; `user` is the task's owner (user_id from the list). */

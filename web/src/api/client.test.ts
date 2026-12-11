@@ -1,5 +1,5 @@
-import { api, ApiError, auth, filterSortPage, onUnauthorized } from "./client";
-import type { MemoryItem } from "./types";
+import { api, ApiError, auth, filterSortPage, onUnauthorized, queryTasks } from "./client";
+import type { MemoryItem, Task } from "./types";
 
 function stubFetch(status: number, body: unknown) {
   const fn = vi.fn(async () => new Response(typeof body === "string" ? body : JSON.stringify(body), { status }));
@@ -85,5 +85,32 @@ describe("filterSortPage (mock paging)", () => {
     const p = filterSortPage(rows, { collection: "x", sort: "importance", dir: "asc", offset: 1, limit: 1 });
     expect(p).toMatchObject({ total: 3 });
     expect(p.items.map((r) => r.id)).toEqual(["d"]);
+  });
+});
+
+describe("tasks", () => {
+  const rows = Array.from({ length: 130 }, (_, i): Task => ({
+    id: `t${String(i).padStart(3, "0")}`, title: `T${i}`, description: "", status: i % 3 === 0 ? "done" : "pending", priority: "medium",
+    project: i % 2 ? "a" : "b", user_id: "u", assignee: i % 5 === 0 ? null : "w", created_at: `2026-01-01T00:${String(i % 60).padStart(2, "0")}:00Z`,
+  }));
+
+  it("sends every filter to the server and nothing for an empty one", async () => {
+    const fetch = stubFetch(200, { tasks: [] });
+    await api.tasks({ status: ["pending", "done"], assignee: "__unassigned__", project: "a", offset: 50, limit: 50, sort: "-updated_at" });
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("/dashboard/api/tasks?status=pending%2Cdone&assignee=__unassigned__&project=a&sort=-updated_at&offset=50&limit=50");
+    await api.tasks({ status: "all" });
+    expect((fetch.mock.calls[1] as unknown as [string])[0]).toBe("/dashboard/api/tasks");
+  });
+
+  it("the mock pages past 100, totals the whole filter and counts statuses ignoring the status filter", () => {
+    const pending = rows.filter((t) => t.status === "pending").length;
+    const r = queryTasks(rows, { status: ["pending"], offset: 50, limit: 50 });
+    expect(r.total).toBe(pending);
+    expect(pending).toBeGreaterThan(50);
+    expect(r.count).toBe(pending - 50);
+    expect(queryTasks(rows, { status: ["pending"], limit: 50 }).count).toBe(50);
+    expect(r.counts.by_status.done).toBe(rows.filter((t) => t.status === "done").length);
+    expect(queryTasks(rows, { assignee: "__unassigned__" }).total).toBe(rows.filter((t) => !t.assignee).length);
+    expect(queryTasks(rows, { limit: 9999 }).count).toBe(130);
   });
 });
