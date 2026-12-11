@@ -119,10 +119,16 @@ async def _one_collection(store: Any) -> dict[str, Any]:
     by_layer: dict[str, dict[str, int]] | None = None
     if len(totals) <= _BY_LAYER_MAX_USERS:
         by_layer = {}
-        for uid in totals:
-            cond = FieldCondition(key="user_id", match=MatchValue(value=uid))
-            facet = await store.facet_counts("memory_layer", [_NOT_DEPRECATED, cond])
-            by_layer[uid] = {layer.value: facet.get(layer.value, 0) for layer in MemoryLayer}
+        try:
+            for uid in totals:
+                cond = FieldCondition(key="user_id", match=MatchValue(value=uid))
+                facet = await store.facet_counts("memory_layer", [_NOT_DEPRECATED, cond])
+                by_layer[uid] = {layer.value: facet.get(layer.value, 0) for layer in MemoryLayer}
+        except Exception:
+            # user_id is indexed but memory_layer is not (a partly backfilled
+            # collection): the exact totals stand, the per-layer split is omitted
+            logger.info("facet unavailable on memory_layer; by_layer omitted")
+            by_layer = None
 
     users = [
         {

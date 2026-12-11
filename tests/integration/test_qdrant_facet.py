@@ -190,7 +190,7 @@ async def test_index_stats_use_facets_and_order_by_on_an_indexed_collection(
     assert "approximate" not in stats
 
 
-async def test_index_stats_without_payload_indexes_fall_back_and_leave_last_null(
+async def test_index_stats_without_payload_indexes_fall_back_to_a_scroll_for_last(
     env: tuple[AsyncQdrantClient, str, list[str]],
 ) -> None:
     from qdrant_client.models import Direction, OrderBy
@@ -217,7 +217,7 @@ async def test_index_stats_without_payload_indexes_fall_back_and_leave_last_null
     stats = await _index_stats(storage)  # no exception reaches the caller
     assert stats is not None
     assert {k: stats[k] for k in EXPECTED_INDEX} == EXPECTED_INDEX
-    assert stats["last_indexed_at"] is None
+    assert stats["last_indexed_at"] == "2026-08-04T09:30:00+00:00"  # newest, by a bounded scroll
 
 
 async def test_index_stats_of_an_empty_index_is_none(

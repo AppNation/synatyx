@@ -498,6 +498,16 @@ class QdrantStorage:
         )
         return [] if response is None else list(response.points)
 
+    async def payload_index_types(self) -> dict[str, str]:
+        """{field: Qdrant index type name} for the payload indexes the collection
+        has right now ({} if it has none or does not exist). Indexes still being
+        built count as present."""
+        info = await self._read(
+            lambda: self._client.get_collection(self._collection_name), None
+        )
+        schema = getattr(info, "payload_schema", None) or {}
+        return {f: schema_type(getattr(i, "data_type", i)) for f, i in schema.items()}
+
     async def has_text_index(self, field: str = "content") -> bool:
         """True when `field` has a full-text payload index (the opt-in content index)."""
         info = await self._read(

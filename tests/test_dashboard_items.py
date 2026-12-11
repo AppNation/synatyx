@@ -493,3 +493,197 @@ def test_item_action_invalidates_the_cached_overview() -> None:
     again = client.get("/dashboard/api/overview").json()
     row = {c["collection"]: c for c in again["collections"]}["ctx_synatyx"]
     assert row["pinned"] == pinned and row["deprecated"] == 2
+
+
+# ── collections without the sort index: a bounded scan, never a 500 ──────────
+
+def _no_indexes(client: TestClient) -> Any:
+    store = client.app.state.qdrant.scoped("ctx_synatyx")  # type: ignore[attr-defined]
+    store.index_types = {}
+    return store
+
+
+def _live_expected(cols: Any, field: str, descending: bool) -> list[str]:
+    """The documented order: points with the field first (ties in id order in both
+    directions), points without it last in id order."""
+    from datetime import datetime
+
+    live = {i: p for i, p in cols["ctx_synatyx"].items() if not p["is_deprecated"]}
+
+    def key(p: dict[str, Any]) -> Any:
+        v = p.get(field)
+        return datetime.fromisoformat(v) if field == "created_at" and v else v
+
+    have = sorted(((i, p) for i, p in live.items() if key(p) is not None), key=lambda r: r[0])
+    have.sort(key=lambda r: key(r[1]), reverse=descending)
+    return [i for i, _ in have] + sorted(i for i, p in live.items() if key(p) is None)
+
+
+def test_no_range_index_serves_every_sort_by_a_scan_and_matches_the_documented_order() -> None:
+    client, cols = _client()
+    _many(client, cols, 60, no_importance=(101, 104, 150))
+    store = _no_indexes(client)
+    for sort, field, desc in (
+        ("importance", "importance", False), ("-importance", "importance", True),
+        ("created_at", "created_at", False), ("-created_at", "created_at", True),
+    ):
+        want = _live_expected(cols, field, desc)
+        got: list[str] = []
+        for offset in range(0, len(want), 15):
+            res = _page(client, sort=sort, limit=15, offset=offset)
+            assert res["order_mode"] == "scan" and res["capped"] is False
+            assert res["total"] == len(want)
+            got += [i["id"] for i in res["items"]]
+        assert got == want, sort  # exact, ties included: the scan is deterministic
+    assert "query" not in store.ops  # order_by was never attempted
+
+
+def test_scan_reads_ids_and_the_sort_field_then_fetches_only_the_page() -> None:
+    client, cols = _client()
+    _many(client, cols, 40)
+    store = _no_indexes(client)
+    seen: list[Any] = []
+    original = store.scroll_by_conditions
+
+    async def spy(conditions: list[Any], **kw: Any) -> Any:
+        seen.append(kw.get("with_payload"))
+        return await original(conditions, **kw)
+
+    store.scroll_by_conditions = spy
+    client.app.state.qdrant.retrieve_calls.clear()  # type: ignore[attr-defined]
+    res = _page(client, sort="-importance", limit=10, offset=20)
+    assert seen and all(s == ["importance"] for s in seen)  # never content
+    assert res["count"] == 10
+    assert client.app.state.qdrant.retrieve_calls == [("ctx_synatyx", 10)]  # type: ignore[attr-defined]
+
+
+def test_the_scan_keeps_every_pushed_down_filter() -> None:
+    client, _ = _client()
+    _no_indexes(client)
+    assert {i["id"] for i in _page(client, layer="L2")["items"]} == {_id(3)}
+    assert {i["id"] for i in _page(client, user="u2")["items"]} == {_id(2)}
+    assert _page(client, include_deprecated="true")["total"] == 4
+    assert _page(client, origin="user-stated")["order_mode"] == "scan"
+    assert _page(client, q="alpha")["q_mode"] == "substring"
+
+
+def test_range_index_decision_by_type() -> None:
+    from src.transports.mcp.dashboard.cache import TTLCache
+
+    client, _ = _client()
+    store = client.app.state.qdrant.scoped("ctx_synatyx")  # type: ignore[attr-defined]
+    cases = [  # (index_types, sort, expected order_mode)
+        ({"created_at": "datetime", "importance": "float"}, "-created_at", "index"),
+        ({"created_at": "datetime", "importance": "float"}, "importance", "index"),
+        ({"importance": "integer"}, "importance", "index"),
+        ({"importance": "float"}, "-created_at", "scan"),          # old/partial set
+        ({"created_at": "datetime"}, "importance", "scan"),
+        ({"created_at": "keyword", "importance": "keyword"}, "-created_at", "scan"),
+        ({"created_at": "integer"}, "-created_at", "scan"),        # integer is not datetime
+        ({"importance": "bool"}, "importance", "scan"),
+        ({}, "-created_at", "scan"),
+    ]
+    for types_, sort, mode in cases:
+        client.app.state.dashboard_cache = TTLCache()  # type: ignore[attr-defined]
+        store.index_types = types_
+        assert _page(client, sort=sort)["order_mode"] == mode, (types_, sort)
+
+
+def test_the_range_check_is_cached_60s_and_warns_once_per_period(caplog: Any) -> None:
+    import logging
+
+    from src.transports.mcp.dashboard.cache import TTLCache
+
+    client, _ = _client()
+    store = _no_indexes(client)
+    now = [1000.0]
+    client.app.state.dashboard_cache = TTLCache(lambda: now[0])  # type: ignore[attr-defined]
+    with caplog.at_level(logging.WARNING, logger="src.transports.mcp.dashboard.items"):
+        for _ in range(5):
+            _page(client)
+        assert store.ops.count("sortschema") == 1
+        warnings = [r for r in caplog.records if "range index" in r.getMessage()]
+        assert len(warnings) == 1 and "ctx_synatyx" in warnings[0].getMessage()
+        _page(client, sort="importance")  # another sort field has its own check
+        now[0] += 61
+        _page(client)
+        assert store.ops.count("sortschema") == 3
+        assert len([r for r in caplog.records if "range index" in r.getMessage()]) == 3
+    # the other collection, with its indexes, never warns
+    assert store.ops.count("sortschema") == 3
+
+
+def test_an_index_dropped_after_the_check_falls_back_and_is_remembered(caplog: Any) -> None:
+    import logging
+
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    client, cols = _client()
+    _many(client, cols, 20)
+    store = client.app.state.qdrant.scoped("ctx_synatyx")  # type: ignore[attr-defined]
+    store.index_types = None  # the schema still claims the index is there
+
+    async def dropped(*_: Any, **__: Any) -> Any:
+        raise UnexpectedResponse(  # type: ignore[arg-type]
+            400, "Bad Request", b'{"status":{"error":"Bad request: No range index for '
+            b'`order_by` key `created_at` of type `datetime` found"}}', {}
+        )
+
+    store.query_ordered = dropped
+    with caplog.at_level(logging.WARNING, logger="src.transports.mcp.dashboard.items"):
+        res = _page(client, sort="-created_at", limit=10)
+    assert res["order_mode"] == "scan" and res["count"] == 10
+    assert [i["id"] for i in res["items"]] == _live_expected(cols, "created_at", True)[:10]
+    assert any("no range index" in r.getMessage().lower() for r in caplog.records)
+    ops = list(store.ops)
+    again = _page(client, sort="-created_at", limit=10, offset=10)
+    assert again["order_mode"] == "scan"
+    assert store.ops.count("sortschema") == ops.count("sortschema")  # remembered, not re-probed
+
+
+def test_an_unrelated_qdrant_error_is_not_swallowed() -> None:
+    import pytest
+
+    client, _ = _client()
+    store = client.app.state.qdrant.scoped("ctx_synatyx")  # type: ignore[attr-defined]
+
+    async def boom(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("qdrant is down")
+
+    store.query_ordered = boom
+    with pytest.raises(RuntimeError, match="qdrant is down"):
+        _page(client)
+
+
+def test_a_capped_scan_is_flagged_and_still_reports_the_exact_total(monkeypatch: Any) -> None:
+    from src.transports.mcp.dashboard import items as mod
+
+    monkeypatch.setattr(mod, "_SCAN_CAP", 5)
+    client, cols = _client()
+    _many(client, cols, 20)
+    _no_indexes(client)
+    res = _page(client, sort="-importance", limit=200)
+    assert res["capped"] is True and res["order_mode"] == "scan"
+    assert res["total"] == 23 and res["count"] == 5  # exact total, first 5 ids scanned
+    fresh, _ = _client()
+    _no_indexes(fresh)
+    assert _page(fresh)["capped"] is False  # 3 live items: under the cap
+
+
+def test_sorted_ids_rules() -> None:
+    from src.transports.mcp.dashboard.items import _sorted_ids
+
+    hits: list[tuple[str, Any]] = [
+        ("c", 0.5), ("a", 0.5), ("b", 0.9), ("z", None), ("y", "text"), ("x", True), ("d", 0.1),
+    ]
+    # strings and bools are not usable importance values: last, in id order
+    assert _sorted_ids(hits, "importance", True) == ["b", "a", "c", "d", "x", "y", "z"]
+    assert _sorted_ids(hits, "importance", False) == ["d", "a", "c", "b", "x", "y", "z"]
+    ts: list[tuple[str, Any]] = [
+        ("m", "2026-01-02T00:00:00+00:00"), ("k", "2026-01-02T00:00:00"),  # naive = UTC: a tie
+        ("n", "2026-01-01T23:00:00-02:00"), ("p", "not a date"), ("q", 5), ("r", None),
+    ]
+    # 23:00-02:00 is 01:00 on Jan 2, the latest; m and k tie at 00:00 UTC, in id order
+    assert _sorted_ids(ts, "created_at", False) == ["k", "m", "n", "p", "q", "r"]
+    assert _sorted_ids(ts, "created_at", True) == ["n", "k", "m", "p", "q", "r"]
+    assert _sorted_ids([], "importance", True) == []

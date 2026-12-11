@@ -35,6 +35,9 @@ _SCAN_CAP = 5000  # q substring fallback: payloads scanned; missing-field segmen
 _TOTAL_TTL = 30.0
 _TOTALS_PREFIX = "items:total:"  # + "<collection>:" ; item actions drop a collection's keys
 _TEXT_INDEX_TTL = 60.0
+_SORT_INDEX_TTL = 60.0
+# Qdrant order_by needs a range-capable payload index on the sort field.
+_RANGE_TYPES = {"created_at": ("datetime",), "importance": ("float", "integer")}
 _LABEL_CHARS = 80
 _ACTIONS = ("pin", "unpin", "deprecate", "restore")
 _SORT_FIELDS = ("created_at", "importance")
@@ -346,6 +349,82 @@ async def _ordered_page(
     return page, capped
 
 
+def _sort_value(sort_field: str, value: Any) -> Any:
+    """Comparable key of a payload value; None when the point has no usable value."""
+    if sort_field == "created_at":
+        return _parse_ts(value) if isinstance(value, str) else None
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _sorted_ids(hits: list[tuple[str, Any]], sort_field: str, descending: bool) -> list[str]:
+    """Ids ordered like the Qdrant path: points with the field first (ties in id
+    order, in both directions), points without it last in id order."""
+    present = sorted(
+        (h for h in hits if _sort_value(sort_field, h[1]) is not None), key=lambda h: h[0]
+    )
+    present.sort(key=lambda h: _sort_value(sort_field, h[1]), reverse=descending)  # stable
+    missing = sorted(h[0] for h in hits if _sort_value(sort_field, h[1]) is None)
+    return [h[0] for h in present] + missing
+
+
+async def _scan_sorted(
+    store: Any, conds: list[Any], sort_field: str, descending: bool, offset: int, limit: int,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Sort without a range index on `sort_field`: every filter is pushed down
+    (plain filters need no index), at most _SCAN_CAP ids plus the sort field are
+    read, sorted in Python and paged; only the page is fetched in full. Returns
+    (payloads, total matches, capped). The total is the exact count even when the
+    scan was capped (then the order is only that of the first _SCAN_CAP points)."""
+    hits: list[tuple[str, Any]] = []
+    cursor: Any = None
+    capped = False
+    while True:
+        points, cursor = await store.scroll_by_conditions(
+            conds, limit=min(1000, _SCAN_CAP - len(hits)), offset=cursor,
+            with_payload=[sort_field],
+        )
+        hits += [(str(pt.id), (pt.payload or {}).get(sort_field)) for pt in points]
+        if cursor is None:
+            break
+        if len(hits) >= _SCAN_CAP:
+            capped = True
+            break
+    ids = _sorted_ids(hits, sort_field, descending)
+    page_ids = ids[offset : offset + limit]
+    total = await store.count_matching(conds) if capped else len(ids)
+    return (await _payloads_by_id(store, page_ids) if page_ids else []), total, capped
+
+
+def _sort_index_key(collection: str, field: str) -> str:
+    return f"items:sortindex:{collection}:{field}"
+
+
+async def _has_range_index(request: Request, qdrant: Any, collection: str, field: str) -> bool:
+    """True when `field` has a range-capable payload index. Read from the collection's
+    payload_schema, cached 60 s; a missing one is logged once per cache period."""
+
+    async def load() -> bool:
+        types = await qdrant.scoped(collection).payload_index_types()
+        ok = types.get(field) in _RANGE_TYPES[field]
+        if not ok:
+            logger.warning(
+                "%s has no %s range index (found %s): /items sorts by a bounded scan of up "
+                "to %d points; backfill with scripts/ensure_payload_indexes.py --apply",
+                collection, "/".join(_RANGE_TYPES[field]), types.get(field), _SCAN_CAP,
+            )
+        return ok
+
+    return bool(
+        await _cache(request).get_or_compute(
+            _sort_index_key(collection, field), _SORT_INDEX_TTL, load
+        )
+    )
+
+
+def _is_no_range_index(exc: BaseException) -> bool:
+    return "range index" in str(exc).lower()
+
+
 async def _scan_page(
     store: Any, conds: list[Any], needle: str, sort_field: str, descending: bool,
     offset: int, limit: int,
@@ -374,15 +453,7 @@ async def _scan_page(
             capped = True
             break
 
-    def key(value: Any) -> Any:
-        if sort_field == "created_at":
-            return _parse_ts(value) if isinstance(value, str) else None
-        return float(value) if isinstance(value, int | float) else None
-
-    present = sorted((h for h in hits if key(h[1]) is not None), key=lambda h: h[0])
-    present.sort(key=lambda h: key(h[1]), reverse=descending)  # stable: ties stay in id order
-    missing = sorted(h[0] for h in hits if key(h[1]) is None)
-    ids = [h[0] for h in present] + missing
+    ids = _sorted_ids(hits, sort_field, descending)
     page_ids = ids[offset : offset + limit]
     return (await _payloads_by_id(store, page_ids) if page_ids else []), len(ids), capped
 
@@ -396,6 +467,28 @@ async def _has_text_index(request: Request, qdrant: Any, collection: str) -> boo
     )
 
 
+async def _indexed_page(
+    request: Request, store: Any, collection: str, conds: list[Any], sort_field: str,
+    descending: bool, offset: int, limit: int,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """The Qdrant order_by path: cached exact counts, then one ordered page."""
+
+    async def counts() -> tuple[int, int]:
+        both = await asyncio.gather(
+            store.count_matching(conds), store.count_matching([*conds, _has(sort_field)])
+        )
+        return both[0], both[1]
+
+    key = json.dumps([repr(c) for c in conds] + [sort_field], sort_keys=True, default=str)
+    total, ordered = await _cache(request).get_or_compute(
+        f"{_TOTALS_PREFIX}{collection}:{key}", _TOTAL_TTL, counts
+    )
+    payloads, capped = await _ordered_page(
+        store, conds, sort_field, descending, offset, limit, total, ordered
+    )
+    return payloads, total, capped
+
+
 async def api_items(request: Request) -> JSONResponse:
     """Items in one collection, filtered, sorted and paged by Qdrant.
 
@@ -404,6 +497,8 @@ async def api_items(request: Request) -> JSONResponse:
     without the sort field come last, in id order. `q` is a case-insensitive
     substring over a capped scan, or a MatchText when the content text index exists
     (`q_mode` says which). `capped` is true only when one of those caps was hit.
+    `order_mode` is "index" (Qdrant order_by) or "scan" (a bounded Python sort, used when
+    the sort field has no range index yet, so an unbackfilled collection still answers).
     """
     storages = _storages(request)
     if storages is None:
@@ -453,10 +548,12 @@ async def api_items(request: Request) -> JSONResponse:
     )
     store = qdrant.scoped(collection)
     q_mode: str | None = None
+    order_mode = "index"
     capped = False
 
     if q and not await _has_text_index(request, qdrant, collection):
         q_mode = "substring"
+        order_mode = "scan"
         payloads, total, capped = await _scan_page(
             store, conds, q.lower(), sort_field, descending, offset, limit
         )
@@ -465,21 +562,34 @@ async def api_items(request: Request) -> JSONResponse:
             q_mode = "text-index"
             conds.append(FieldCondition(key="content", match=MatchText(text=q)))
 
-        async def counts() -> tuple[int, int]:
-            both = await asyncio.gather(
-                store.count_matching(conds), store.count_matching([*conds, _has(sort_field)])
-            )
-            return both[0], both[1]
+        use_index = await _has_range_index(request, qdrant, collection, sort_field)
+        if use_index:
+            try:
+                payloads, total, capped = await _indexed_page(
+                    request, store, collection, conds, sort_field, descending, offset, limit
+                )
+            except Exception as exc:
+                if not _is_no_range_index(exc):
+                    raise
+                # the index was dropped after the schema check: remember it for the period
+                logger.warning(
+                    "%s: Qdrant has no range index on %s any more; sorting by scan",
+                    collection, sort_field,
+                )
+                cache = _cache(request)
+                key = _sort_index_key(collection, sort_field)
+                cache.invalidate(key)
 
-        key = json.dumps(
-            [repr(c) for c in conds] + [sort_field], sort_keys=True, default=str
-        )
-        total, ordered = await _cache(request).get_or_compute(
-            f"{_TOTALS_PREFIX}{collection}:{key}", _TOTAL_TTL, counts
-        )
-        payloads, capped = await _ordered_page(
-            store, conds, sort_field, descending, offset, limit, total, ordered
-        )
+                async def gone() -> bool:
+                    return False
+
+                await cache.get_or_compute(key, _SORT_INDEX_TTL, gone)
+                use_index = False
+        if not use_index:
+            order_mode = "scan"
+            payloads, total, capped = await _scan_sorted(
+                store, conds, sort_field, descending, offset, limit
+            )
 
     out: dict[str, Any] = {
         "collection": collection,
@@ -487,6 +597,7 @@ async def api_items(request: Request) -> JSONResponse:
         "total": total,
         "offset": offset,
         "capped": capped,
+        "order_mode": order_mode,
         "generated_at": datetime.now(UTC).isoformat(),
         "items": [_item_summary(p) for p in payloads],
     }

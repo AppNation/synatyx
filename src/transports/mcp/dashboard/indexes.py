@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 from qdrant_client.models import Direction, FieldCondition, MatchValue, OrderBy
@@ -60,6 +61,14 @@ async def _scroll_payloads(
 
 # ── /indexes ─────────────────────────────────────────────────────────────────
 
+def _stamp(raw: str) -> datetime:
+    try:
+        ts = datetime.fromisoformat(raw)
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+
+
 async def _index_stats(scoped: Any) -> dict[str, Any] | None:
     """Stats of one index collection from counts and facets, not a scan.
     None when the collection is empty (one cheap call)."""
@@ -97,7 +106,13 @@ async def _index_stats(scoped: Any) -> dict[str, Any] | None:
         if records:
             last = (records[0].payload or {}).get("indexed_at")
     except Exception:
-        logger.info("order_by indexed_at unavailable on %s", scoped.collection_name)
+        # no datetime index on indexed_at (an old collection): the newest value of
+        # a bounded scroll of the first chunk of each file instead
+        logger.info("order_by indexed_at unavailable on %s; bounded scroll", scoped.collection_name)
+        recs, capped = await _scroll_payloads(scoped, [_FIRST_CHUNK], ["indexed_at"], _FILE_CAP)
+        stamps = [p["indexed_at"] for p in recs if isinstance(p.get("indexed_at"), str)]
+        last = max(stamps, key=_stamp, default=None)
+        approximate = approximate or capped
 
     out: dict[str, Any] = {
         "files": files,

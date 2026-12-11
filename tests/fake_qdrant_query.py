@@ -65,6 +65,8 @@ class QdrantQueryFake:
     """Mixin: a class provides `_rows()` -> [(point id, payload)] in any order."""
 
     text_index = False
+    # What payload_index_types() reports; None = the full current schema.
+    index_types: dict[str, str] | None = None
     ops: list[str]
 
     def _rows(self) -> list[tuple[str, dict[str, Any]]]:
@@ -82,6 +84,12 @@ class QdrantQueryFake:
         )  # the tie-boundary counts carry a range on the sort key
         self.ops.append("tiecount" if ranged else "count")
         return len(self._match(conditions))
+
+    async def payload_index_types(self) -> dict[str, str]:
+        self.ops.append("sortschema")
+        if self.index_types is not None:
+            return self.index_types
+        return {"created_at": "datetime", "importance": "float"}
 
     async def has_text_index(self, field: str = "content") -> bool:
         self.ops.append("schema")

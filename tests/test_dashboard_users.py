@@ -28,6 +28,7 @@ class MemClient:
     def __init__(self, data: dict[str, list[dict[str, Any]]], no_facet: set[str]) -> None:
         self.data = data
         self.no_facet = no_facet
+        self.no_facet_keys: set[str] = set()  # facet keys without a payload index
         self.calls: list[tuple[str, str]] = []
         self.fail: set[str] = set()  # collections whose info call raises (server disconnected)
         self.scrolls: list[dict[str, Any]] = []
@@ -54,7 +55,7 @@ class MemClient:
         self.peak = max(self.peak, self.active)
         try:
             await asyncio.sleep(0.001)
-            if collection_name in self.no_facet:
+            if collection_name in self.no_facet or key in self.no_facet_keys:
                 raise UnexpectedResponse(400, "Bad Request", b"Index required", {})  # type: ignore[arg-type]
             counts: dict[str, int] = {}
             for p in self.data[collection_name]:
@@ -214,6 +215,22 @@ def test_one_collection_without_a_facet_index_uses_a_bounded_scroll() -> None:
     assert (u["total"], u["active"], u["deprecated"], u["pinned"]) == (3, 2, 1, 1)
     assert body["approximate"] is False
     assert all("content" not in s["with_payload"] for s in mem.scrolls)
+
+
+def test_user_id_indexed_but_memory_layer_not_keeps_exact_totals_and_omits_by_layer() -> None:
+    # a partly backfilled collection: the user_id facet works, the memory_layer one is a 400
+    client, mem, _ = _app({"ctx_part": _pts({"u1": 6, "u2": 3}, deprecated=1, pinned=2)})
+    mem.no_facet_keys = {"memory_layer"}
+    res = client.get("/dashboard/api/users", params={"collection": "ctx_part"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["by_layer_omitted"] is True
+    got = {
+        u["user_id"]: (u["total"], u["active"], u["deprecated"], u["pinned"])
+        for u in body["users"]
+    }
+    assert got == {"u1": (6, 5, 1, 2), "u2": (3, 2, 1, 2)}
+    assert all("by_layer" not in u for u in body["users"]) and not mem.scrolls
 
 
 def test_unknown_collection_is_400() -> None:

@@ -214,13 +214,28 @@ def test_facet_failure_falls_back_to_a_selector_scroll_without_content() -> None
     )
 
 
-def test_order_by_failure_leaves_last_indexed_null_without_error() -> None:
-    client, mem, _ = _app(_fixture())
+def test_order_by_failure_falls_back_to_the_newest_indexed_at_of_a_bounded_scroll() -> None:
+    data = _fixture()
+    client, mem, _ = _app(data)
     mem.no_order_by = {"ctx_myapp__index"}
     body = client.get("/dashboard/api/indexes").json()
     assert body["failed_collections"] == []
     ix = body["indexes"][0]
-    assert ix["last_indexed_at"] is None and ix["files"] == 3
+    assert ix["last_indexed_at"] == _old_stats(data["ctx_myapp__index"])["last_indexed_at"]
+    assert ix["files"] == 3 and "approximate" not in ix
+    # the fallback reads the field only, never content
+    assert not any(_content_requested(s["with_payload"]) for s in mem.scrolls)
+
+
+def test_order_by_failure_on_points_without_indexed_at_is_null_not_an_error() -> None:
+    data = _fixture()
+    for p in data["ctx_myapp__index"]:
+        del p["indexed_at"]  # an index written before indexed_at existed
+    client, mem, _ = _app(data)
+    mem.no_order_by = {"ctx_myapp__index"}
+    body = client.get("/dashboard/api/indexes").json()
+    assert body["failed_collections"] == []
+    assert body["indexes"][0]["last_indexed_at"] is None
 
 
 def test_a_failed_collection_is_reported_and_cached_5s_not_60s() -> None:
