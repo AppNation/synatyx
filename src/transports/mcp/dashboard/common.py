@@ -37,6 +37,7 @@ COLLECTIONS_TTL = 30.0
 # recompute every collection.
 PARTIAL_TTL = 5.0
 _COLLECTIONS_KEY = "collections"
+_INDEX_COLLECTIONS_KEY = "index_collections"
 
 
 def _cache(request: Request) -> TTLCache:
@@ -85,3 +86,31 @@ def _uuid_ids(ids: list[str]) -> list[str]:
         except ValueError:
             continue
     return list(out)
+
+
+def _is_index_collection_name(name: str) -> bool:
+    from src.core.project import is_index_collection
+
+    return name.startswith(_COLLECTION_PREFIX) and is_index_collection(name)
+
+
+async def _index_collection_names(request: Request, qdrant: Any = None) -> set[str]:
+    """Names of the code/doc index collections (ctx_<slug>__index), cached 30s
+    like the memory collection list, single-flight."""
+    qdrant = qdrant if qdrant is not None else request.app.state.qdrant
+
+    async def load() -> set[str]:
+        return {n for n in await qdrant.get_all_collections() if _is_index_collection_name(n)}
+
+    result: set[str] = await _cache(request).get_or_compute(
+        _INDEX_COLLECTIONS_KEY, COLLECTIONS_TTL, load
+    )
+    return result
+
+
+async def _valid_index_collection(request: Request, collection: str, qdrant: Any = None) -> bool:
+    """Is `collection` an index collection? One refresh of the cached list on a miss."""
+    if collection in await _index_collection_names(request, qdrant):
+        return True
+    _cache(request).invalidate(_INDEX_COLLECTIONS_KEY)
+    return collection in await _index_collection_names(request, qdrant)

@@ -116,6 +116,8 @@ INDEX_PAYLOAD_SCHEMA: dict[str, Any] = {
     "symbol": "keyword",
     "language": "keyword",
     "chunk_index": "integer",
+    # lets the dashboard read the newest index time with one order_by scroll
+    "indexed_at": "datetime",
     "content": {
         "type": "text",
         "tokenizer": "word",

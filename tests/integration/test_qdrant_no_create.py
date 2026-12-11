@@ -95,6 +95,19 @@ async def _indexed_fields(raw: AsyncQdrantClient, name: str) -> set[str]:
     return set(info.payload_schema)
 
 
+async def _wait_indexed(client: AsyncQdrantClient, name: str, fields: set[str]) -> None:
+    """Payload indexes are built in the background (the request path does not wait),
+    so poll the collection's payload_schema until `fields` are all there."""
+    import asyncio
+
+    for _ in range(100):
+        info = await client.get_collection(name)
+        if fields <= set(info.payload_schema):
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"{name}: payload indexes {fields} not built in 10s")
+
+
 READS: list[tuple[str, dict[str, Any]]] = [
     ("context_retrieve", {"query": "anything"}),
     ("context_retrieve", {"query": "anything", "memory_layers": ["L2", "L3", "L4"]}),
@@ -155,7 +168,7 @@ async def test_store_creates_collection_with_payload_indexes(
     )
     assert res["embedded"] is True
     assert collection_for(slug) in await _names(raw)
-    assert set(MEMORY_PAYLOAD_SCHEMA) <= await _indexed_fields(raw, collection_for(slug))
+    await _wait_indexed(raw, collection_for(slug), set(MEMORY_PAYLOAD_SCHEMA))
 
 
 async def test_store_after_collection_deleted_under_running_server_recreates(
@@ -170,7 +183,7 @@ async def test_store_after_collection_deleted_under_running_server_recreates(
 
     assert res["embedded"] is True
     assert collection_for(slug) in await _names(raw)
-    assert set(MEMORY_PAYLOAD_SCHEMA) <= await _indexed_fields(raw, collection_for(slug))
+    await _wait_indexed(raw, collection_for(slug), set(MEMORY_PAYLOAD_SCHEMA))
     listed = await server._dispatch("context_list", {"user_id": USER, "project": slug})
     assert [i["content"] for i in listed["items"]] == ["second"]
 
@@ -190,7 +203,7 @@ async def test_index_push_creates_index_collection_with_index_schema(
     )
     assert "error" not in res
     assert index_collection_for(slug) in await _names(raw)
-    assert set(INDEX_PAYLOAD_SCHEMA) <= await _indexed_fields(raw, index_collection_for(slug))
+    await _wait_indexed(raw, index_collection_for(slug), set(INDEX_PAYLOAD_SCHEMA))
 
 
 async def test_set_project_creates_collection(
@@ -198,7 +211,7 @@ async def test_set_project_creates_collection(
 ) -> None:
     await server._dispatch("context_set_project", {"user_id": USER, "project": slug})
     assert collection_for(slug) in await _names(raw)
-    assert set(MEMORY_PAYLOAD_SCHEMA) <= await _indexed_fields(raw, collection_for(slug))
+    await _wait_indexed(raw, collection_for(slug), set(MEMORY_PAYLOAD_SCHEMA))
 
 
 async def test_existing_collection_still_gets_payload_indexes_on_first_touch(
@@ -211,7 +224,7 @@ async def test_existing_collection_still_gets_payload_indexes_on_first_touch(
     )
     assert await _indexed_fields(raw, collection_for(slug)) == set()
     await server._dispatch("context_list", {"user_id": USER, "project": slug})
-    assert set(MEMORY_PAYLOAD_SCHEMA) <= await _indexed_fields(raw, collection_for(slug))
+    await _wait_indexed(raw, collection_for(slug), set(MEMORY_PAYLOAD_SCHEMA))
 
 
 async def test_postgres_only_tool_with_project_creates_nothing(

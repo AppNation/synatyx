@@ -280,6 +280,16 @@ export interface IndexInfo {
   by_language: Record<string, number>;
   last_indexed_at: string | null;
   users: string[];
+  /** The per-file scan hit its cap, so by_language/users may be incomplete. */
+  approximate?: boolean;
+}
+/** GET /indexes: failed collections ride along as `error` rows; the client splits them out. */
+export interface IndexesResponse {
+  indexes: IndexInfo[];
+  /** Index collections with no chunks; the server leaves them out of `indexes`. */
+  empty_count?: number;
+  /** Collections that could not be read; non-empty = partial list. */
+  failed_collections?: string[];
 }
 export interface IndexNode {
   id: string;

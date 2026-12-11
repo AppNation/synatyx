@@ -40,6 +40,19 @@ async def env() -> AsyncIterator[tuple[AsyncQdrantClient, str, list[str]]]:
     await client.close()
 
 
+async def _wait_indexed(client: AsyncQdrantClient, name: str, fields: set[str]) -> None:
+    """Payload indexes are built in the background (the request path does not wait),
+    so poll the collection's payload_schema until `fields` are all there."""
+    import asyncio
+
+    for _ in range(100):
+        info = await client.get_collection(name)
+        if fields <= set(info.payload_schema):
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"{name}: payload indexes {fields} not built in 10s")
+
+
 def _points() -> list[PointStruct]:
     spec = [  # (layer, deprecated, pinned)
         ("L2", False, False), ("L2", True, False), ("L3", False, True), ("L3", False, False),
@@ -76,6 +89,7 @@ async def test_stats_via_facet_on_an_indexed_collection(
     created.append(name)
     storage = _storage(raw_url, name)
     await storage.init_collection()  # creates the payload indexes
+    await _wait_indexed(client, name, {"memory_layer", "is_deprecated", "user_id"})
     await client.upsert(name, points=_points())
 
     facet = await storage.facet_counts("memory_layer")
@@ -124,3 +138,95 @@ async def test_stats_of_empty_and_missing_collections_are_zeros(
             0, 0, 0, 0,
         )
     assert not await client.collection_exists(name)  # the read did not create it
+
+
+# ── code-index stats (dashboard /indexes) ────────────────────────────────────
+
+def _index_points() -> list[PointStruct]:
+    spec = [  # (path, chunk_index, chunk_total, language, user, indexed_at)
+        ("a.py", 0, 2, "python", "u1", "2026-08-03T10:00:00+00:00"),
+        ("a.py", 1, 2, "python", "u1", "2026-08-03T10:00:00+00:00"),
+        ("b.py", 0, 1, "python", "u2", "2026-08-04T09:30:00+00:00"),
+        ("README.md", 0, 1, "markdown", "u1", "2026-08-02T08:00:00+00:00"),
+    ]
+    return [
+        PointStruct(
+            id=str(uuid.uuid4()), vector=[0.1] * VECTOR_SIZE,
+            payload={"path": p, "chunk_index": i, "chunk_total": t, "language": lang,
+                     "user_id": u, "indexed_at": ts, "content": f"body of {p}#{i}"},
+        )
+        for p, i, t, lang, u, ts in spec
+    ]
+
+
+EXPECTED_INDEX = {
+    "files": 3, "chunks": 4, "by_language": {"python": 2, "markdown": 1}, "users": ["u1", "u2"],
+}
+
+
+async def test_index_stats_use_facets_and_order_by_on_an_indexed_collection(
+    env: tuple[AsyncQdrantClient, str, list[str]],
+) -> None:
+    from qdrant_client.models import FieldCondition, MatchValue
+
+    from src.transports.mcp.dashboard.indexes import _index_stats
+
+    client, raw_url, created = env
+    name = f"ctx_w3ix_{uuid.uuid4().hex[:8]}__index"
+    created.append(name)
+    storage = _storage(raw_url, name)
+    await storage.init_collection()  # index payload schema, incl. indexed_at as datetime
+    await _wait_indexed(client, name, {"language", "user_id", "chunk_index", "indexed_at"})
+    await client.upsert(name, points=_index_points())
+
+    first = [FieldCondition(key="chunk_index", match=MatchValue(value=0))]
+    assert await storage.facet_counts("language", first) == {"python": 2, "markdown": 1}
+    assert await storage.facet_counts("user_id", first) == {"u1": 2, "u2": 1}
+
+    stats = await _index_stats(storage)
+    assert stats is not None
+    assert {k: stats[k] for k in EXPECTED_INDEX} == EXPECTED_INDEX
+    assert stats["last_indexed_at"] == "2026-08-04T09:30:00+00:00"
+    assert "approximate" not in stats
+
+
+async def test_index_stats_without_payload_indexes_fall_back_and_leave_last_null(
+    env: tuple[AsyncQdrantClient, str, list[str]],
+) -> None:
+    from qdrant_client.models import Direction, OrderBy
+
+    from src.transports.mcp.dashboard.indexes import _index_stats
+
+    client, raw_url, created = env
+    name = f"ctx_w3ixraw_{uuid.uuid4().hex[:8]}__index"
+    created.append(name)
+    await client.create_collection(
+        name, vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE)
+    )
+    await client.upsert(name, points=_index_points())
+    storage = _storage(raw_url, name)
+
+    with pytest.raises(Exception):  # noqa: B017 - no index: the facet fails
+        await storage.facet_counts("language")
+    with pytest.raises(Exception):  # noqa: B017 - no datetime index: order_by fails
+        await storage.scroll_by_conditions(
+            [], limit=1, with_payload=["indexed_at"],
+            order_by=OrderBy(key="indexed_at", direction=Direction.DESC),
+        )
+
+    stats = await _index_stats(storage)  # no exception reaches the caller
+    assert stats is not None
+    assert {k: stats[k] for k in EXPECTED_INDEX} == EXPECTED_INDEX
+    assert stats["last_indexed_at"] is None
+
+
+async def test_index_stats_of_an_empty_index_is_none(
+    env: tuple[AsyncQdrantClient, str, list[str]],
+) -> None:
+    from src.transports.mcp.dashboard.indexes import _index_stats
+
+    client, raw_url, created = env
+    name = f"ctx_w3ixempty_{uuid.uuid4().hex[:8]}__index"
+    created.append(name)
+    await _storage(raw_url, name).init_collection()
+    assert await _index_stats(_storage(raw_url, name)) is None

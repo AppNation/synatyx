@@ -14,6 +14,7 @@ import type {
   IndexChunks,
   IndexGraph,
   IndexInfo,
+  IndexesResponse,
   ItemAction,
   ItemDetail,
   ItemsPage,
@@ -373,9 +374,16 @@ export const api = {
     return delay(x, signal);
   },
 
-  async indexes(signal?: AbortSignal): Promise<{ indexes: IndexInfo[] }> {
-    if (!MOCK_ALL) return request("/indexes", { signal });
-    return delay({ indexes: mockStore().indexes }, signal);
+  async indexes(signal?: AbortSignal): Promise<IndexesResponse> {
+    if (!MOCK_ALL) {
+      const raw = await request<{ indexes: (IndexInfo | { collection: string; error: true })[]; empty_count?: number; failed_collections?: string[] }>("/indexes", { signal });
+      return {
+        indexes: raw.indexes.filter((i): i is IndexInfo => !("error" in i)),
+        empty_count: raw.empty_count ?? 0,
+        failed_collections: raw.failed_collections ?? [],
+      };
+    }
+    return delay({ indexes: mockStore().indexes, empty_count: 0, failed_collections: [] }, signal);
   },
   async indexGraph(collection: string, signal?: AbortSignal): Promise<IndexGraph> {
     if (!MOCK_ALL) return request("/index_graph", { query: { collection }, signal });
@@ -397,10 +405,11 @@ export const api = {
     });
     return delay(g, signal);
   },
-  async indexChunks(collection: string, q = "", limit = 100, signal?: AbortSignal): Promise<IndexChunks> {
-    if (!MOCK_ALL) return request("/index_chunks", { query: { collection, q, limit }, signal });
-    const n = q.toLowerCase();
-    const xs = (mockStore().chunks[collection] ?? []).filter((c) => !n || c.path.toLowerCase().includes(n) || (c.symbol ?? "").toLowerCase().includes(n));
+  /** `path` is an exact file path (a file click); `q` a substring over path or symbol. */
+  async indexChunks(collection: string, o: { q?: string; path?: string } = {}, limit = 100, signal?: AbortSignal): Promise<IndexChunks> {
+    if (!MOCK_ALL) return request("/index_chunks", { query: { collection, q: o.q || undefined, path: o.path || undefined, limit }, signal });
+    const n = (o.q ?? "").toLowerCase();
+    const xs = (mockStore().chunks[collection] ?? []).filter((c) => (o.path ? c.path === o.path : !n || c.path.toLowerCase().includes(n) || (c.symbol ?? "").toLowerCase().includes(n)));
     return delay({ total: xs.length, chunks: xs.slice(0, limit) }, signal);
   },
 

@@ -287,7 +287,10 @@ class QdrantStorage:
             )
 
     async def retrieve_points(
-        self, ids: list[str], with_payload: bool = True, with_vectors: bool = False
+        self,
+        ids: list[str],
+        with_payload: bool | list[str] = True,
+        with_vectors: bool = False,
     ) -> list[Any]:
         if not ids:
             return []
@@ -327,15 +330,26 @@ class QdrantStorage:
         conditions: list[Any],
         limit: int = 1000,
         offset: Any = None,
-        with_payload: bool = True,
+        with_payload: bool | list[str] = True,
+        order_by: Any = None,
     ) -> tuple[list[Any], Any]:
+        """One scroll page. `with_payload` may be a list of field names (a
+        payload selector: only those fields come back, e.g. never `content`);
+        `order_by` is a qdrant OrderBy (needs a payload index on its key)."""
+        extra: dict[str, Any] = {"order_by": order_by} if order_by is not None else {}
         return await self._scroll(
-            scroll_filter=Filter(must=conditions),
+            scroll_filter=Filter(must=conditions) if conditions else None,
             limit=limit,
             offset=offset,
             with_payload=with_payload,
             with_vectors=False,
+            **extra,
         )
+
+    async def count_matching(self, conditions: list[Any]) -> int:
+        """Exact count of points matching all `conditions` (0 if the collection
+        does not exist)."""
+        return await self._count(Filter(must=conditions) if conditions else None)
 
     async def text_search(self, conditions: list[Any], limit: int = 20) -> list[Any]:
         """Keyword lookup via a scroll with MatchText/MatchValue conditions —
