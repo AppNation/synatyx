@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from src.storage.qdrant import QdrantStorage
+from src.storage.qdrant import QdrantStorage, build_indexes_on_existing
 from src.storage.redis import RedisStorage
 
 COLLECTION_PREFIX = "ctx_"
@@ -129,8 +129,9 @@ class ProjectManager:
     async def _storage_for_slug(self, slug: str, index: bool = False) -> QdrantStorage:
         """Return a cached QdrantStorage for the slug, never creating its collection.
 
-        On a cache miss, an existing collection gets its payload indexes
-        ensured (idempotent) so old collections keep what they had.
+        On a cache miss, an existing collection gets its payload indexes ensured
+        (idempotent, wait=false) ONLY when QDRANT_BUILD_INDEXES_ON_EXISTING is on;
+        by default nothing is created on an existing collection.
         """
         cache_key = f"{slug}{INDEX_SUFFIX}" if index else slug
         if cache_key not in self._cache:
@@ -139,7 +140,7 @@ class ProjectManager:
                 port=self._default.port,
                 collection_name=index_collection_for(slug) if index else collection_for(slug),
             )
-            if await storage.collection_exists():
+            if build_indexes_on_existing() and await storage.collection_exists():
                 await storage.ensure_payload_indexes(storage.payload_schema())
             self._cache[cache_key] = storage
         return self._cache[cache_key]

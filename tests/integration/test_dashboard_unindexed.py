@@ -122,7 +122,12 @@ async def _build(
             await client.create_payload_index(name, field, schema, wait=True)
         wanted = set(old)
     elif state == "full":
-        await base.scoped(name).init_collection()  # the current schema, as a fresh install
+        # the current schema, as a fresh install has it (init_collection leaves an
+        # already existing collection alone, so ask for the indexes directly)
+        failures = await base.scoped(name).ensure_payload_indexes(
+            base.scoped(name).payload_schema(), wait=True
+        )
+        assert failures == []
         wanted = set(base.scoped(name).payload_schema())
         wanted.discard("content")  # the memory text index is opt-in, the code one is built
         if code:

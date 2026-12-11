@@ -14,6 +14,11 @@ and left alone. Empty collections are skipped (they get their indexes on the fir
 write). Memory collections (ctx_<slug>, ctx_users) get MEMORY_PAYLOAD_SCHEMA;
 ctx_<slug>__index collections get INDEX_PAYLOAD_SCHEMA.
 
+--apply --limit N processes at most N collections that need work (sorted by name;
+complete ones are skipped without counting) and ends with "done X, remaining Y": run it
+again for the next N. This script is the deliberate path: it ignores
+QDRANT_BUILD_INDEXES_ON_EXISTING.
+
 Exit code: 0 done / nothing to do, 1 stopped on an error, 2 conflicts found (dry run or
 --apply): the rest is still created, the conflicting indexes are left untouched.
 Runbook: docs/notes/payload-index-backfill.md
@@ -41,6 +46,13 @@ from src.storage.payload_indexes import (  # noqa: E402
 from src.storage.qdrant import schema_type  # noqa: E402
 
 
+def _positive(raw: str) -> int:
+    n = int(raw)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
 def _parse(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument(
@@ -57,6 +69,11 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--with-content-text", action="store_true",
         help="also create the full-text index on memory `content`",
+    )
+    p.add_argument(
+        "--limit", type=_positive, metavar="N",
+        help="with --apply: process at most N collections that need work, then stop "
+        "(already-complete ones are skipped without counting); re-run for the next N",
     )
     p.add_argument("--timeout", type=float, default=600.0, help="seconds per Qdrant call (600)")
     return p.parse_args(argv)
@@ -113,28 +130,40 @@ async def run(args: argparse.Namespace) -> int:
                 f"DRY RUN: nothing changed. {todo} index(es) would be created; "
                 "re-run with --apply."
             )
+            if args.limit:
+                needy = [p for p in plans if p.missing]
+                print(
+                    f"--limit {args.limit}: --apply would process the first "
+                    f"{min(args.limit, len(needy))} of {len(needy)} collection(s) that need work."
+                )
             return 2 if conflicts else 0
 
-        todo_plans = [p for p in plans if p.missing]
-        total = len(todo_plans)
+        needy = [p for p in plans if p.missing]  # sorted by name, complete ones excluded
+        batch = needy[: args.limit] if args.limit else needy
+        total = len(batch)
         state = {"n": 0}
 
         def progress(plan: CollectionPlan, done: int) -> None:
             state["n"] += 1
-            print(f"[{state['n']}/{total}] {plan.name}: created {done}, verified")
+            print(
+                f"[{state['n']}/{total}] {plan.name}: created {done}, verified "
+                f"(remaining {len(needy) - state['n']})"
+            )
 
         try:
-            created = await apply_plans(client, plans, pause=args.pause, on_progress=progress)
+            created = await apply_plans(client, batch, pause=args.pause, on_progress=progress)
         except ApplyError as exc:
             print(
                 f"\nSTOPPED at {exc.collection}.{exc.field}: {exc.error}\n"
                 f"Progress: {state['n']} of {total} collection(s) finished, "
                 f"{exc.created} index(es) created before this one. Nothing else was changed; "
-                "fix the cause and re-run (it only creates what is missing).",
+                "fix the cause and re-run (it only creates what is missing).\n"
+                f"done {state['n']}, remaining {len(needy) - state['n']}",
                 file=sys.stderr,
             )
             return 1
         print(f"\nDONE: {created} index(es) created across {total} collection(s).")
+        print(f"done {total}, remaining {len(needy) - total}")
         if conflicts:
             print(f"CONFLICTS left untouched ({conflicts}): fix them by hand, then re-run:")
             for p in plans:

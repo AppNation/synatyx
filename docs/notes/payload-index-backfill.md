@@ -20,11 +20,19 @@ Empty collections are skipped; they get the indexes on their first write.
 
 ## 0. Before you start
 
-When to run it: **before or after the deploy**. The new app code also creates the
-missing indexes the first time it touches an old collection, but with
-`wait=false`: the request does not wait, Qdrant builds the index in the
-background. So the backfill can safely run after the deploy as well. The script
-itself waits for each build (`wait=true`) and verifies it.
+When to run it: **before or after the deploy**. By default (`QDRANT_BUILD_INDEXES_ON_EXISTING`
+unset or `false`) the app builds **no** payload index on a collection that already
+exists, not on startup, not on the first request that touches it, not on a write:
+an index build on a big collection is heavy and maps memory, so it is left to this
+script, run on purpose. Only a collection the app itself creates (a new project, or
+one re-created after it was deleted) gets the full schema, with `wait=false`. The
+app logs which mode is active once at startup (`payload indexes on EXISTING
+collections: OFF/ON`). Setting `QDRANT_BUILD_INDEXES_ON_EXISTING=true` restores the
+old behaviour (ensure the full schema, `wait=false`, the first time an existing
+collection is touched); leave it off while the old collections are being backfilled.
+Until a collection is backfilled the dashboard still answers on it, only slower
+(`/items` reports `order_mode: "scan"`). This script ignores the setting: it is the
+deliberate path, and it waits for each build (`wait=true`) and verifies it.
 
 1. **Take a snapshot** (Qdrant keeps working while it runs):
    ```bash
@@ -72,7 +80,8 @@ changes what filters on that field can do. Decide per case; the fix is to drop
 that one index by hand (`DELETE /collections/<name>/index/<field>`) and re-run.
 
 Options: `--only <collection>` (repeatable) to limit the run, `--qdrant-url`
-(default is the app's `QDRANT_HOST`/`QDRANT_PORT`), `--with-content-text`.
+(default is the app's `QDRANT_HOST`/`QDRANT_PORT`), `--with-content-text`,
+`--limit N` (see section 2).
 
 ## 2. Apply
 
@@ -82,11 +91,31 @@ Try one small collection first:
 docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py --apply --only ctx_synatyx
 ```
 
-Then all of them:
+Then work through the rest **in batches**, not all at once:
 
 ```bash
-docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py --apply
+docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py --apply --limit 5
 ```
+
+`--limit N` processes at most N collections that still need work, in sorted name
+order; collections that are already complete (or only have conflicts, or are empty)
+are skipped and do not count. After each collection it prints
+`[k/N] <name>: created C, verified (remaining R)`, and the run ends with
+`done X, remaining Y`. Run the same command again for the next N until it says
+`remaining 0`. Without `--limit` it does everything in one go.
+
+**Between batches, check Qdrant's memory maps** (index builds map memory; the kernel
+limit is `vm.max_map_count`). On the host:
+
+```bash
+sysctl vm.max_map_count          # the limit
+docker top <qdrant-container>    # the Qdrant process id(s) on the host
+wc -l /proc/<pid>/maps           # maps in use, for each pid from docker top
+```
+
+Compare the count with the limit: stay under about **70%** of `vm.max_map_count`.
+If a batch leaves it above that, stop, wait for it to settle (or raise the limit
+deliberately) before the next batch; do not keep going.
 
 - One collection at a time, one field at a time, each waiting until Qdrant
   reports the index built (`wait=true`).
@@ -95,7 +124,7 @@ docker compose exec -T synatyx-mcp python scripts/ensure_payload_indexes.py --ap
 - After each collection it re-reads `payload_schema` and checks every created
   field is there with the right type.
 - It **stops at the first error** and says where: collection, field, the error,
-  and how many collections / indexes were done. Nothing is rolled back (indexes
+  how many collections / indexes were done, and `done X, remaining Y`. Nothing is rolled back (indexes
   already created are valid). Fix the cause and run the same command again: it
   only creates what is still missing.
 - `--timeout 600` is the per-call limit in seconds.

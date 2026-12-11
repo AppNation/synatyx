@@ -233,9 +233,23 @@ async def test_routing_never_creates(monkeypatch: pytest.MonkeyPatch) -> None:
     assert client.created == 0 and client.indexes == 0
 
 
-async def test_routing_existing_collection_gets_indexes_once(
+async def test_routing_existing_collection_gets_no_indexes_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    client = FakeClient(exists=True)
+    _patch_client(monkeypatch, client)
+    pm = ProjectManager(FakeRedis(), QdrantStorage())  # type: ignore[arg-type]
+    first = await pm.get_storage_for("old")
+    assert client.indexes == 0 and client.created == 0
+    assert await pm.get_storage_for("old") is first
+
+
+async def test_routing_existing_collection_gets_indexes_once_when_the_gate_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.config import settings
+
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", True)
     client = FakeClient(exists=True)
     _patch_client(monkeypatch, client)
     pm = ProjectManager(FakeRedis(), QdrantStorage())  # type: ignore[arg-type]

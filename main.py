@@ -54,7 +54,7 @@ async def _connect_with_retry(
 async def _run_mcp_stdio() -> None:
     from src.config import settings
     from src.storage.postgres import PostgresStorage
-    from src.storage.qdrant import QdrantStorage
+    from src.storage.qdrant import QdrantStorage, log_index_build_mode
     from src.storage.redis import RedisStorage
     from src.transports.mcp.server import SynatyxMCPServer
 
@@ -63,6 +63,7 @@ async def _run_mcp_stdio() -> None:
         port=settings.qdrant.port,
         collection_name=settings.qdrant.collection_name,
     )
+    log_index_build_mode()
     await _connect_with_retry("Qdrant", qdrant.init_collection)
 
     redis = RedisStorage(url=settings.redis.url)

@@ -8,6 +8,7 @@ Each test uses a unique project slug and deletes whatever it created.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import uuid
@@ -98,7 +99,6 @@ async def _indexed_fields(raw: AsyncQdrantClient, name: str) -> set[str]:
 async def _wait_indexed(client: AsyncQdrantClient, name: str, fields: set[str]) -> None:
     """Payload indexes are built in the background (the request path does not wait),
     so poll the collection's payload_schema until `fields` are all there."""
-    import asyncio
 
     for _ in range(100):
         info = await client.get_collection(name)
@@ -214,11 +214,32 @@ async def test_set_project_creates_collection(
     await _wait_indexed(raw, collection_for(slug), set(MEMORY_PAYLOAD_SCHEMA))
 
 
-async def test_existing_collection_still_gets_payload_indexes_on_first_touch(
-    server: SynatyxMCPServer, raw: AsyncQdrantClient, slug: str
+async def test_existing_collection_gets_no_payload_indexes_on_first_touch_by_default(
+    server: SynatyxMCPServer, raw: AsyncQdrantClient, slug: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from qdrant_client.models import Distance, VectorParams
 
+    from src.config import settings
+
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", False)
+    await raw.create_collection(
+        collection_for(slug), vectors_config=VectorParams(size=1536, distance=Distance.COSINE)
+    )
+    await server._dispatch("context_list", {"user_id": USER, "project": slug})
+    await asyncio.sleep(1.0)  # a wrongly started background build would show by now
+    assert await _indexed_fields(raw, collection_for(slug)) == set()
+
+
+async def test_existing_collection_gets_payload_indexes_on_first_touch_when_the_gate_is_on(
+    server: SynatyxMCPServer, raw: AsyncQdrantClient, slug: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qdrant_client.models import Distance, VectorParams
+
+    from src.config import settings
+
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", True)
     await raw.create_collection(
         collection_for(slug), vectors_config=VectorParams(size=1536, distance=Distance.COSINE)
     )

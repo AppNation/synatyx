@@ -73,6 +73,29 @@ CONTENT_TEXT_INDEX = TextIndexParams(
 )
 
 
+def build_indexes_on_existing() -> bool:
+    """QDRANT_BUILD_INDEXES_ON_EXISTING: may a request-path trigger create payload
+    indexes on a collection that already existed? Read per call (tests flip it)."""
+    from src.config import settings
+
+    return bool(settings.qdrant.build_indexes_on_existing)
+
+
+def log_index_build_mode() -> None:
+    """Log, once at startup, whether existing collections get indexes built."""
+    if build_indexes_on_existing():
+        logger.info(
+            "payload indexes on EXISTING collections: ON (QDRANT_BUILD_INDEXES_ON_EXISTING=true); "
+            "the first touch of an existing collection ensures the full schema, wait=false"
+        )
+    else:
+        logger.info(
+            "payload indexes on EXISTING collections: OFF (QDRANT_BUILD_INDEXES_ON_EXISTING "
+            "unset/false); only collections created by this process get indexes; backfill "
+            "the rest with scripts/ensure_payload_indexes.py --apply"
+        )
+
+
 class IndexFailure(NamedTuple):
     """A payload index that could not be created."""
 
@@ -244,19 +267,27 @@ class QdrantStorage:
 
     async def init_collection(self) -> None:
         """Create the collection if it doesn't exist, with keyword indexes on
-        the fields every hot filter uses. Idempotent. This is the ONLY place a
+        the fields every hot filter uses. Idempotent. Only a collection whose
+        create_collection call succeeded here gets the full schema; an existing one
+        (or a lost creation race) gets none unless QDRANT_BUILD_INDEXES_ON_EXISTING
+        is on. This is the ONLY place a
         collection is created: writers reach it explicitly (set_project, the
         startup default) or through `_write`'s recreate-on-404."""
+        created = False
         if not await self.collection_exists():
             try:
                 await self._client.create_collection(
                     collection_name=self._collection_name,
                     vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
                 )
+                created = True
             except UnexpectedResponse as exc:
-                # Two writers raced to create it: the loser's 409 is success.
+                # Two writers raced to create it: the loser's 409 is success, but
+                # the collection is the winner's (it builds the indexes).
                 if exc.status_code != 409:
                     raise
+        if not created and not build_indexes_on_existing():
+            return  # an existing collection: no index build without the opt-in
         failures = await self.ensure_payload_indexes(self.payload_schema())
         if failures:
             logger.error(

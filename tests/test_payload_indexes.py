@@ -111,8 +111,9 @@ async def test_unreadable_schema_falls_back_to_creating_everything() -> None:
 
 
 async def test_init_collection_logs_a_summary_and_does_not_crash(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", True)
     client = FakeClient({"ctx_p": (0, {})})
     client.fail |= {("ctx_p", "created_at"), ("ctx_p", "is_pinned")}
 
@@ -132,7 +133,10 @@ async def test_the_request_path_does_not_wait_for_index_builds() -> None:
     assert client.created and all(w is False for _, _, w in client.created)
 
 
-async def test_init_collection_on_a_write_does_not_wait_either() -> None:
+async def test_init_collection_on_a_write_does_not_wait_either(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", True)
     client = FakeClient({"ctx_p": (0, {})})
 
     async def exists(_: str) -> bool:
@@ -148,6 +152,7 @@ async def test_first_touch_of_an_old_collection_does_not_wait(
 ) -> None:
     from src.core.project import ProjectManager
 
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", True)
     client = FakeClient({"ctx_old": (5, {})})
 
     async def exists(_: str) -> bool:
@@ -377,3 +382,102 @@ def test_only_and_with_content_text(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _run(monkeypatch, client, "--apply", "--only", "ctx_b", "--with-content-text") == 0
     assert {c for c, _, _ in client.created} == {"ctx_b"}
     assert client.cols["ctx_b"]["schema"]["content"] == "text"
+
+
+# ── --limit: backfill in batches ─────────────────────────────────────────────
+
+def _needy(n: int) -> dict[str, tuple[int, dict[str, str]]]:
+    return {f"ctx_n{i}": (7, {}) for i in range(1, n + 1)}
+
+
+CONFLICT_EXIT = 2  # the one standing conflict keeps the exit code at 2
+
+
+def test_limit_processes_n_needy_collections_then_the_next_n(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cols = {
+        "ctx_a_complete": (7, dict(MEM_TYPES)),     # sorts first, already complete: not counted
+        "ctx_b_conflict": (7, {**MEM_TYPES, "created_at": "keyword"}),  # nothing missing
+        "ctx_c_empty": (0, {}),
+        **_needy(5),
+    }
+    client = FakeClient(cols)
+    assert _run(monkeypatch, client, "--apply", "--limit", "2") == CONFLICT_EXIT
+    out = capsys.readouterr().out
+    assert {c for c, _, _ in client.created} == {"ctx_n1", "ctx_n2"}
+    assert "[1/2] ctx_n1" in out and "(remaining 4)" in out
+    assert "[2/2] ctx_n2" in out and "(remaining 3)" in out
+    assert "done 2, remaining 3" in out
+    first = len(client.created)
+
+    assert _run(monkeypatch, client, "--apply", "--limit", "2") == CONFLICT_EXIT
+    out = capsys.readouterr().out
+    assert {c for c, _, _ in client.created[first:]} == {"ctx_n3", "ctx_n4"}
+    assert "done 2, remaining 1" in out
+
+    assert _run(monkeypatch, client, "--apply", "--limit", "2") == CONFLICT_EXIT
+    out = capsys.readouterr().out
+    assert {c for c, _, _ in client.created[first:]} == {"ctx_n3", "ctx_n4", "ctx_n5"}
+    assert "done 1, remaining 0" in out
+    n = len(client.created)
+    assert _run(monkeypatch, client, "--apply", "--limit", "2") == CONFLICT_EXIT
+    assert len(client.created) == n and "done 0, remaining 0" in capsys.readouterr().out
+
+
+def test_without_limit_everything_runs_and_reports_remaining_0(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = FakeClient(_needy(3))
+    assert _run(monkeypatch, client, "--apply") == 0
+    assert {c for c, _, _ in client.created} == {"ctx_n1", "ctx_n2", "ctx_n3"}
+    assert "done 3, remaining 0" in capsys.readouterr().out
+
+
+def test_limit_larger_than_the_work_is_fine(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = FakeClient(_needy(2))
+    assert _run(monkeypatch, client, "--apply", "--limit", "50") == 0
+    assert "done 2, remaining 0" in capsys.readouterr().out
+
+
+def test_limit_must_be_positive(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for bad in ("0", "-1", "x"):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, FakeClient(_needy(1)), "--apply", "--limit", bad)
+        assert exc.value.code == 2
+    assert "must be at least 1" in capsys.readouterr().err
+
+
+def test_a_dry_run_with_limit_changes_nothing_and_says_what_apply_would_do(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = FakeClient(_needy(5))
+    assert _run(monkeypatch, client, "--limit", "2") == 0
+    assert client.created == []
+    assert "would process the first 2 of 5" in capsys.readouterr().out
+
+
+def test_apply_with_limit_stops_at_the_first_failure_and_names_the_collection(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = FakeClient(_needy(5))
+    client.fail.add(("ctx_n2", "is_pinned"))
+    assert _run(monkeypatch, client, "--apply", "--limit", "3") == 1
+    captured = capsys.readouterr()
+    assert "STOPPED at ctx_n2.is_pinned" in captured.err
+    assert "done 1, remaining 4" in captured.err  # ctx_n1 finished; n2..n5 still need work
+    touched = {c for c, _, _ in client.created}
+    assert "ctx_n3" not in touched and "ctx_n4" not in touched  # nothing after the failure
+
+
+def test_the_script_ignores_the_runtime_gate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(settings.qdrant, "build_indexes_on_existing", False)
+    client = FakeClient(_needy(1))
+    assert _run(monkeypatch, client, "--apply") == 0
+    assert {c for c, _, _ in client.created} == {"ctx_n1"}
