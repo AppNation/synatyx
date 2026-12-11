@@ -7,11 +7,11 @@ import { scoped, useScope } from "../lib/scope";
 import { RefreshContext, useApi } from "../lib/useApi";
 import { agentColor } from "../lib/labels";
 import { NAV, projectColor, projectsOf } from "../lib/nav";
-import { Icon, type IconName } from "./ui";
+import { Icon, PartialNote, type IconName } from "./ui";
 
-function Switcher({ label, value, color, items, onPick, onOpen, testId }: {
+function Switcher({ label, value, color, items, onPick, onOpen, testId, footer }: {
   label: string; value: string; color: string; items: { value: string; label: string; n?: number; color?: string }[];
-  onPick: (v: string) => void; onOpen?: () => void; testId: string;
+  onPick: (v: string) => void; onOpen?: () => void; testId: string; footer?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -58,6 +58,7 @@ function Switcher({ label, value, color, items, onPick, onOpen, testId }: {
             </div>
           </div>
         ))}
+        {footer}
       </div>
     </div>
   );
@@ -118,7 +119,7 @@ export function Topbar({ overview, theme, onTheme, onPalette }: { overview?: Ove
   // users across all collections: one request (the server aggregates), fetched only when the switcher opens
   const usersApi = useApi(wantUsers && overview ? `users:${projects.join(",")}` : null, async (signal) => {
     const res = await api.allUsers(signal);
-    return res.users.map((u): [string, number] => [u.user_id, u.total]);
+    return { users: res.users.map((u): [string, number] => [u.user_id, u.total]), failed: res.failed_collections ?? [] };
   });
   const nav = NAV.find((n) => (n.path === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.path)));
   const [, force] = useState(0);
@@ -126,7 +127,7 @@ export function Topbar({ overview, theme, onTheme, onPalette }: { overview?: Ove
     const t = setInterval(() => force((n) => n + 1), 15000);
     return () => clearInterval(t);
   }, []);
-  const userItems = [{ value: "", label: "All users" }, ...(usersApi.data ?? (user ? [[user, 0] as [string, number]] : [])).map(([u, n]) => ({ value: u, label: u, n: n || undefined, color: agentColor(u) }))];
+  const userItems = [{ value: "", label: "All users" }, ...(usersApi.data?.users ?? (user ? [[user, 0] as [string, number]] : [])).map(([u, n]) => ({ value: u, label: u, n: n || undefined, color: agentColor(u) }))];
   return (
     <header className="topbar">
       <div className="crumb">{nav?.label ?? "Synatyx"}</div>
@@ -142,7 +143,7 @@ export function Topbar({ overview, theme, onTheme, onPalette }: { overview?: Ove
         ]}
         onPick={(v) => setScope({ project: v })}
       />
-      <Switcher testId="user-switcher" label="User" value={user} color={user ? agentColor(user) : "var(--line-2)"} items={userItems} onOpen={() => setWantUsers(true)} onPick={(v) => setScope({ user: v })} />
+      <Switcher testId="user-switcher" label="User" value={user} color={user ? agentColor(user) : "var(--line-2)"} items={userItems} onOpen={() => setWantUsers(true)} onPick={(v) => setScope({ user: v })} footer={usersApi.data?.failed.length ? <PartialNote n={usersApi.data.failed.length} what="user list" onRetry={bump} /> : undefined} />
       <button className="search-btn" onClick={onPalette} aria-label="Open command palette">
         <Icon name="search" />
         <span className="lbl">Search or jump to…</span>

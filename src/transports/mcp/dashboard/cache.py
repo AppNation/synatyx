@@ -1,5 +1,6 @@
 """A small in-process async TTL cache with single-flight.
 
+`ttl` is seconds, or a function of the computed value (0 = do not store).
 Concurrent callers of the same key share ONE computation; a failed computation
 is not cached (every waiter of that flight sees the error, the next call
 retries). No Redis: this is per process, per app, on purpose.
@@ -22,7 +23,7 @@ class TTLCache:
         self._dirty: set[str] = set()  # in-flight keys invalidated mid-computation
 
     async def get_or_compute(
-        self, key: str, ttl: float, compute: Callable[[], Awaitable[T]]
+        self, key: str, ttl: float | Callable[[T], float], compute: Callable[[], Awaitable[T]]
     ) -> T:
         hit = self._values.get(key)
         if hit is not None and hit[0] > self._clock():
@@ -44,8 +45,11 @@ class TTLCache:
                 flight.cancel()
             raise
         else:
-            if key not in self._dirty:
-                self._values[key] = (self._clock() + ttl, value)
+            # `ttl` may be a function of the result: a partial result can ask for
+            # a short TTL, or 0 to not be stored at all.
+            seconds = ttl(value) if callable(ttl) else ttl
+            if seconds > 0 and key not in self._dirty:
+                self._values[key] = (self._clock() + seconds, value)
             flight.set_result(value)
             return value
         finally:

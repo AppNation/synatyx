@@ -33,6 +33,7 @@ class MemClient:
         self.data = data
         self.no_facet = no_facet
         self.calls: list[tuple[str, str]] = []
+        self.fail: set[str] = set()  # collections whose info call raises (server disconnected)
 
     async def get_collections(self) -> Any:
         return types.SimpleNamespace(
@@ -42,6 +43,8 @@ class MemClient:
 
     async def get_collection(self, name: str) -> Any:
         self.calls.append(("get_collection", name))
+        if name in self.fail:
+            raise ConnectionError("Server disconnected without sending a response")
         return types.SimpleNamespace(points_count=len(self.data[name]))
 
     async def count(self, collection_name: str, count_filter: Filter | None = None,
@@ -203,3 +206,67 @@ def test_missing_ids_are_uuids() -> None:  # guards the helper graph/detail rely
 
     a = str(uuid.uuid4())
     assert _uuid_ids([a, a, "not-a-uuid", a.upper()]) == [a]
+
+
+# ── a failing collection must not look like a complete result ─────────────────
+
+def _failing_app() -> tuple[TestClient, MemClient, Any]:
+    data = {"ctx_ok": _pts(10, pinned=2), "ctx_bad": _pts(7), "ctx_users": _pts(3), "ctx_e": []}
+    client, mem, pg = _app(data, open_tasks=5)
+    mem.fail = {"ctx_bad"}
+    return client, mem, pg
+
+
+def test_failed_collection_is_reported_and_excluded_from_totals() -> None:
+    client, _, _ = _failing_app()
+    res = client.get("/dashboard/api/overview")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["failed_collections"] == ["ctx_bad"]
+    assert body["totals"]["failed_collections"] == 1
+    # still listed, flagged, no counts
+    bad = next(c for c in body["collections"] if c["collection"] == "ctx_bad")
+    assert bad == {"collection": "ctx_bad", "slug": "bad", "is_user_global": False, "error": True}
+    # totals cover the readable collections only (10 + 3), and say how many that was
+    assert body["totals"]["total"] == 13
+    assert body["totals"]["collections"] == 3
+    assert body["totals"]["open_tasks"] == 5
+
+
+def test_partial_overview_is_cached_5s_then_recomputed_and_a_retry_recovers() -> None:
+    from src.transports.mcp.dashboard.cache import TTLCache
+
+    client, mem, _ = _failing_app()
+    now = [1000.0]
+    client.app.state.dashboard_cache = TTLCache(lambda: now[0])  # type: ignore[attr-defined]
+
+    first = client.get("/dashboard/api/overview").json()
+    assert first["failed_collections"] == ["ctx_bad"]
+    n = len(mem.calls)
+    now[0] += 4.9
+    assert client.get("/dashboard/api/overview").json() == first
+    assert len(mem.calls) == n  # within 5s: served from the cache, Qdrant is not hit again
+
+    now[0] += 0.2  # 5.1s: expired, long before the 60s a complete result gets
+    client.get("/dashboard/api/overview")
+    assert len(mem.calls) > n
+
+    mem.fail = set()  # Qdrant is back
+    now[0] += 5.1
+    recovered = client.get("/dashboard/api/overview").json()
+    assert recovered["failed_collections"] == [] and recovered["totals"]["failed_collections"] == 0
+    assert recovered["totals"]["total"] == 20
+    assert all("error" not in c for c in recovered["collections"])
+    n = len(mem.calls)
+    now[0] += 30
+    client.get("/dashboard/api/overview")
+    assert len(mem.calls) == n  # complete again: the 60s TTL applies
+
+
+def test_complete_overview_is_still_cached_and_has_empty_failed_list() -> None:
+    client, mem, _ = _app({"ctx_a": _pts(3)})
+    first = client.get("/dashboard/api/overview").json()
+    assert first["failed_collections"] == [] and first["totals"]["failed_collections"] == 0
+    n = len(mem.calls)
+    client.get("/dashboard/api/overview")
+    assert len(mem.calls) == n

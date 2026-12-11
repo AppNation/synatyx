@@ -10,6 +10,7 @@ from starlette.responses import JSONResponse
 
 from src.models.memory_layer import MemoryLayer
 from src.transports.mcp.dashboard.common import (
+    PARTIAL_TTL,
     _cache,
     _memory_collection_names,
     _storages,
@@ -71,14 +72,23 @@ async def _collection_user_totals(store: Any) -> tuple[dict[str, int], bool]:
 async def _all_users(qdrant: Any, names: list[str]) -> dict[str, Any]:
     sem = asyncio.Semaphore(_PARALLEL)
 
-    async def one(name: str) -> tuple[str, dict[str, int], bool]:
+    async def one(name: str) -> tuple[str, dict[str, int], bool] | None:
         async with sem:
-            totals, approx = await _collection_user_totals(qdrant.scoped(name))
+            try:
+                totals, approx = await _collection_user_totals(qdrant.scoped(name))
+            except Exception:
+                logger.exception("user totals failed for %s", name)
+                return None
             return name, totals, approx
 
     users: dict[str, dict[str, Any]] = {}
     approximate: list[str] = []
-    for name, totals, approx in await asyncio.gather(*(one(n) for n in names)):
+    failed: list[str] = []
+    for name, result in zip(names, await asyncio.gather(*(one(n) for n in names)), strict=True):
+        if result is None:
+            failed.append(name)
+            continue
+        _, totals, approx = result
         if approx:
             approximate.append(name)
         for uid, n in totals.items():
@@ -88,7 +98,12 @@ async def _all_users(qdrant: Any, names: list[str]) -> dict[str, Any]:
             if approx:
                 u["approximate"] = True
     ranked = sorted(users.values(), key=lambda u: (-u["total"], u["user_id"]))
-    return {"count": len(ranked), "users": ranked, "approximate_collections": sorted(approximate)}
+    return {
+        "count": len(ranked),
+        "users": ranked,
+        "approximate_collections": sorted(approximate),
+        "failed_collections": sorted(failed),
+    }
 
 
 async def _one_collection(store: Any) -> dict[str, Any]:
@@ -175,8 +190,12 @@ async def api_users(request: Request) -> JSONResponse:
         async def compute() -> dict[str, Any]:
             return await _all_users(qdrant, sorted(await _memory_collection_names(request, qdrant)))
 
+        def ttl(result: dict[str, Any]) -> float:
+            # partial (a collection failed): cached only briefly, then retried
+            return PARTIAL_TTL if result["failed_collections"] else USERS_ALL_TTL
+
         cache = _cache(request)
-        return JSONResponse(await cache.get_or_compute(USERS_ALL_KEY, USERS_ALL_TTL, compute))
+        return JSONResponse(await cache.get_or_compute(USERS_ALL_KEY, ttl, compute))
 
     if not await _valid_collection(request, collection, qdrant):
         return JSONResponse({"error": f"unknown collection {collection!r}"}, status_code=400)

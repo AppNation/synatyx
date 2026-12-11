@@ -32,6 +32,10 @@ def _iso(ts: datetime | None) -> str | None:
 
 
 COLLECTIONS_TTL = 30.0
+# A partial result (a collection failed) is cached briefly: still marked partial and
+# retried soon, but a persistently failing collection does not make every load
+# recompute every collection.
+PARTIAL_TTL = 5.0
 _COLLECTIONS_KEY = "collections"
 
 

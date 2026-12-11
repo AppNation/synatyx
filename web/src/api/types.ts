@@ -55,6 +55,13 @@ export interface CollectionStats {
   pinned: number;
   by_layer: ByLayer;
 }
+/** A collection whose counts could not be read (Qdrant error): no counts. */
+export interface FailedCollection {
+  collection: string;
+  slug: string;
+  is_user_global: boolean;
+  error: true;
+}
 export interface ServerInfo {
   version: string;
   commit: string;
@@ -68,11 +75,18 @@ export interface Overview {
     pinned: number;
     by_layer: ByLayer;
     collections: number;
+    /** Collections that could not be read; the totals exclude them. */
+    failed_collections?: number;
     open_tasks: number;
   };
+  /** The collections that were read (the client drops the `error: true` rows). */
   collections: CollectionStats[];
+  /** Names of the collections that could not be read; non-empty = partial totals. */
+  failed_collections?: string[];
   server: ServerInfo;
 }
+/** GET /overview as the server sends it: failed collections ride along as `error` rows. */
+export type RawOverview = Omit<Overview, "collections"> & { collections: (CollectionStats | FailedCollection)[] };
 
 // ── memories ────────────────────────────────────────────────────
 export interface MemoryItem {
@@ -168,6 +182,8 @@ export interface AllUsers {
   users: { user_id: string; total: number; collections: number; approximate?: boolean }[];
   /** Collections whose counts came from a capped scroll. */
   approximate_collections: string[];
+  /** Collections that could not be read; the list is partial and was not cached. */
+  failed_collections?: string[];
 }
 
 // ── graph ───────────────────────────────────────────────────────

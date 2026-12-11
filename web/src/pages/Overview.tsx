@@ -1,11 +1,12 @@
+import { useContext } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, collectionFor } from "../api/client";
 import { LAYER_NAMES, LAYERS } from "../api/types";
-import { Agent, ErrorState, Icon, SkeletonBlock, StatusChip, type IconName } from "../components/ui";
+import { Agent, ErrorState, Icon, PartialNote, SkeletonBlock, StatusChip, type IconName } from "../components/ui";
 import { ago, fmt, usd } from "../lib/format";
 import { useShell } from "../lib/nav";
 import { scoped, useScope } from "../lib/scope";
-import { useApi } from "../lib/useApi";
+import { RefreshContext, useApi } from "../lib/useApi";
 import { openOf } from "./tasks/logic";
 
 function Spark({ values, color }: { values: number[]; color: string }) {
@@ -37,6 +38,7 @@ export function OverviewPage() {
   const { overview } = useShell();
   const [sp] = useSearchParams();
   const { project, user } = useScope();
+  const { bump } = useContext(RefreshContext);
   const briefs = useApi(`ov:briefs:${project}`, (signal) => api.briefs({ project: project || undefined }, signal));
   // KPI counts and the activity feed come from one scoped request; no task table is fetched whole.
   const tasks = useApi(`ov:tasks:${project}:${user}`, (signal) => api.tasks({ project: project || undefined, user: user || undefined, sort: "-updated_at", limit: 10 }, signal));
@@ -95,6 +97,7 @@ export function OverviewPage() {
           <Spark values={days.map((d) => d.embedding_tokens)} color="var(--violet)" />
         </Kpi>
       </div>
+      {!!overview.failed_collections?.length && <PartialNote n={overview.failed_collections.length} what="totals" onRetry={bump} />}
       <div className="ov-grid">
         <div className="grid">
           <div className="card">

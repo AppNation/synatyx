@@ -110,4 +110,57 @@ describe("App", () => {
     expect(await screen.findByText(/That key was rejected/)).toBeInTheDocument();
     expect(sessionStorage.getItem("synatyx_admin_key")).toBeNull();
   });
+
+  describe("partial results", () => {
+    const withFailure = (): void => {
+      fixtures["/overview"] = {
+        ...overview,
+        totals: { ...overview.totals, failed_collections: 1 },
+        collections: [...overview.collections, { collection: "ctx_bad", slug: "bad", is_user_global: false, error: true }],
+        failed_collections: ["ctx_bad"],
+      };
+    };
+    afterEach(() => {
+      fixtures["/overview"] = overview;
+      fixtures["/users"] = { count: 2, users: [{ user_id: "tanertombas", total: 9, collections: 2 }, { user_id: "tombastaner", total: 4, collections: 1 }], approximate_collections: [] };
+    });
+
+    it("shows one muted warning under the KPIs, and Retry refetches", async () => {
+      sessionStorage.setItem("synatyx_admin_key", "k");
+      withFailure();
+      render(<App />);
+      const note = await screen.findByTestId("partial-note");
+      expect(note).toHaveTextContent("1 collection could not be read; totals are partial.");
+      expect(calls("/overview")).toBe(1);
+      await userEvent.click(within(note).getByRole("button", { name: "Retry" }));
+      await waitFor(() => expect(calls("/overview")).toBe(2));
+    });
+
+    it("does not list the failed collection as a project", async () => {
+      sessionStorage.setItem("synatyx_admin_key", "k");
+      withFailure();
+      render(<App />);
+      const sw = await screen.findByTestId("project-switcher");
+      await userEvent.click(within(sw).getByRole("button"));
+      const opts = (await within(sw).findAllByRole("option")).map((o) => o.textContent);
+      expect(opts.some((t) => /bad/.test(t ?? ""))).toBe(false);
+      expect(opts.some((t) => /synatyx/.test(t ?? ""))).toBe(true);
+    });
+
+    it("shows no warning when every collection was read", async () => {
+      sessionStorage.setItem("synatyx_admin_key", "k");
+      render(<App />);
+      await screen.findByTitle("server version · commit");
+      expect(screen.queryByTestId("partial-note")).toBeNull();
+    });
+
+    it("shows the same note in the user switcher footer", async () => {
+      sessionStorage.setItem("synatyx_admin_key", "k");
+      fixtures["/users"] = { count: 1, users: [{ user_id: "tanertombas", total: 9, collections: 1 }], approximate_collections: [], failed_collections: ["ctx_a", "ctx_b"] };
+      render(<App />);
+      const sw = await screen.findByTestId("user-switcher");
+      await userEvent.click(within(sw).getByRole("button"));
+      expect(await within(sw).findByTestId("partial-note")).toHaveTextContent("2 collections could not be read; user list is partial.");
+    });
+  });
 });

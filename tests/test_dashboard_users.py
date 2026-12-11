@@ -29,6 +29,7 @@ class MemClient:
         self.data = data
         self.no_facet = no_facet
         self.calls: list[tuple[str, str]] = []
+        self.fail: set[str] = set()  # collections whose info call raises (server disconnected)
         self.scrolls: list[dict[str, Any]] = []
         self.active = 0
         self.peak = 0
@@ -42,6 +43,8 @@ class MemClient:
 
     async def get_collection(self, name: str) -> Any:
         self.calls.append(("get_collection", name))
+        if name in self.fail:
+            raise ConnectionError("Server disconnected without sending a response")
         return types.SimpleNamespace(points_count=len(self.data[name]))
 
     async def facet(self, collection_name: str, key: str, facet_filter: Filter | None = None,
@@ -239,3 +242,40 @@ def test_an_unknown_name_gets_one_refresh_then_400() -> None:
     # a valid name afterwards is served from the freshly cached list
     assert client.get("/dashboard/api/users", params={"collection": "ctx_a"}).status_code == 200
     assert listed() == 2
+
+
+def test_all_collections_lists_a_failing_collection_and_returns_the_rest() -> None:
+    client, mem, _ = _app({"ctx_a": _pts({"u1": 4}), "ctx_bad": _pts({"u1": 9, "u2": 1})})
+    mem.fail = {"ctx_bad"}
+    res = client.get("/dashboard/api/users")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["failed_collections"] == ["ctx_bad"]
+    assert body["users"] == [{"user_id": "u1", "total": 4, "collections": 1}]
+
+
+def test_a_partial_users_list_is_cached_5s_not_60s() -> None:
+    from src.transports.mcp.dashboard.cache import TTLCache
+
+    client, mem, app = _app({"ctx_a": _pts({"u1": 4}), "ctx_bad": _pts({"u2": 2})})
+    now = [1000.0]
+    app.state.dashboard_cache = TTLCache(lambda: now[0])
+    mem.fail = {"ctx_bad"}
+    client.get("/dashboard/api/users")
+    n = len(mem.calls)
+    now[0] += 4.9
+    client.get("/dashboard/api/users")
+    assert len(mem.calls) == n  # within 5s: cached
+    now[0] += 0.2
+    client.get("/dashboard/api/users")
+    assert len(mem.calls) > n  # past 5s: recomputed, not held for 60s
+
+    mem.fail = set()
+    now[0] += 5.1
+    body = client.get("/dashboard/api/users").json()
+    assert body["failed_collections"] == []
+    assert {u["user_id"] for u in body["users"]} == {"u1", "u2"}
+    n = len(mem.calls)
+    now[0] += 30
+    client.get("/dashboard/api/users")
+    assert len(mem.calls) == n  # complete: the 60s TTL

@@ -22,6 +22,8 @@ import type {
   Layer,
   MemoryItem,
   Overview,
+  RawOverview,
+  CollectionStats,
   Skill,
   SkillDetail,
   Task,
@@ -200,7 +202,14 @@ export function queryTasks(all: Task[], q: TasksQuery): TasksResponse {
 // ── endpoints ───────────────────────────────────────────────────
 export const api = {
   async overview(signal?: AbortSignal): Promise<Overview> {
-    if (!MOCK_ALL) return request<Overview>("/overview", { signal });
+    if (!MOCK_ALL) {
+      const raw = await request<RawOverview>("/overview", { signal });
+      return {
+        ...raw,
+        collections: raw.collections.filter((c): c is CollectionStats => !("error" in c)),
+        failed_collections: raw.failed_collections ?? [],
+      };
+    }
     const s = mockStore();
     const cols = [...s.projects, "users"].map((p) => {
       const xs = s.items.filter((x) => x.project === p);
@@ -214,9 +223,10 @@ export const api = {
     return delay({
       totals: {
         total: s.items.length, active: act.length, deprecated: s.items.length - act.length, pinned: act.filter((x) => x.is_pinned).length,
-        by_layer: byLayer(act), collections: cols.length, open_tasks: s.tasks.filter((t) => t.status === "pending").length,
+        by_layer: byLayer(act), collections: cols.length, failed_collections: 0, open_tasks: s.tasks.filter((t) => t.status === "pending").length,
       },
       collections: cols,
+      failed_collections: [],
       server: s.server,
     }, signal);
   },
@@ -295,7 +305,7 @@ export const api = {
     const users = [...totals.entries()]
       .map(([user_id, t]) => ({ user_id, total: t.total, collections: t.cols.size }))
       .sort((a, b) => b.total - a.total || a.user_id.localeCompare(b.user_id));
-    return delay({ count: users.length, users, approximate_collections: [] }, signal);
+    return delay({ count: users.length, users, approximate_collections: [], failed_collections: [] }, signal);
   },
 
   async users(collection: string, signal?: AbortSignal): Promise<{ users: UserStats[] }> {
