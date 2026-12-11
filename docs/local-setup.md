@@ -203,6 +203,11 @@ the server named by `SYNATYX_IT_DATABASE_URL` (default
 `docker-compose.local.yml` Postgres) and drops it afterwards; your own data is untouched.
 If the server is unreachable every test skips.
 
+`tests/integration/test_qdrant_no_create.py` checks the collection-creation rules against a real
+Qdrant. It creates and deletes `ctx_w3it_*` collections, so it runs only when
+`SYNATYX_IT_QDRANT_URL` is set explicitly (e.g. `http://localhost:26333`, a throwaway container);
+unset, it skips, so it never touches a Qdrant someone else is using.
+
 ---
 
 ## Troubleshooting

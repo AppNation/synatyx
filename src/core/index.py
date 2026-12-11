@@ -804,13 +804,5 @@ class IndexSearchService:
     async def _dense(
         self, vector: list[float], conditions: list[Any], limit: int
     ) -> list[tuple[str, dict[str, Any], float]]:
-        from qdrant_client.models import Filter
-
-        results = await self._storage.client.query_points(
-            collection_name=self._storage.collection_name,
-            query=vector,
-            query_filter=Filter(must=list(conditions)),
-            limit=limit,
-            with_payload=True,
-        )
-        return [(str(r.id), r.payload or {}, r.score) for r in results.points]
+        points = await self._storage.query_dense(vector, conditions, limit)
+        return [(str(r.id), r.payload or {}, r.score) for r in points]

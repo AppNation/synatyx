@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC
-from typing import Any
+from typing import Any, TypeVar
 
 from qdrant_client import AsyncQdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
     Distance,
     FieldCondition,
@@ -20,6 +22,32 @@ from src.models.memory_layer import MemoryLayer
 DEFAULT_COLLECTION = "ctx_default"
 VECTOR_SIZE = 1536  # OpenAI ada-002 / sentence-transformers default
 
+T = TypeVar("T")
+
+# Payload indexes on every memory collection (ctx_<slug>, ctx_users): the
+# fields every hot filter uses.
+MEMORY_PAYLOAD_SCHEMA: dict[str, Any] = {
+    "user_id": "keyword",
+    "memory_layer": "keyword",
+    "is_deprecated": "bool",
+    "project": "keyword",
+    "session_id": "keyword",
+    "type": "keyword",
+}
+
+
+def is_missing_collection(exc: BaseException) -> bool:
+    """True when Qdrant rejected a call because the *collection* does not exist.
+
+    A 404 for a missing point ("No point with id ...") is a different thing and
+    must keep propagating, so the body has to name the collection.
+    """
+    if not isinstance(exc, UnexpectedResponse) or exc.status_code != 404:
+        return False
+    body = exc.content.decode("utf-8", "replace") if isinstance(exc.content, bytes) else ""
+    body = body.lower()
+    return "collection" in body and ("doesn't exist" in body or "not found" in body)
+
 
 class QdrantStorage:
     def __init__(
@@ -32,6 +60,7 @@ class QdrantStorage:
         self._port = port
         self._collection_name = collection_name
         self._client = AsyncQdrantClient(host=host, port=port)
+        self._payload_schema: dict[str, Any] | None = None
 
     @property
     def host(self) -> str:
@@ -71,30 +100,71 @@ class QdrantStorage:
         clone._port = self._port
         clone._collection_name = collection_name
         clone._client = self._client
+        clone._payload_schema = None
         return clone
 
     @property
     def client(self) -> AsyncQdrantClient:
         return self._client
 
+    def payload_schema(self) -> dict[str, Any]:
+        """Payload indexes this collection gets when it is created: the code/doc
+        index collections (ctx_<slug>__index) use their own schema."""
+        if self._payload_schema is not None:
+            return self._payload_schema
+        if self._collection_name.endswith("__index"):
+            from src.core.index import INDEX_PAYLOAD_SCHEMA
+            return dict(INDEX_PAYLOAD_SCHEMA)
+        return MEMORY_PAYLOAD_SCHEMA
+
+    async def collection_exists(self) -> bool:
+        """Read-only existence check (never creates)."""
+        return bool(await self._client.collection_exists(self._collection_name))
+
     async def init_collection(self) -> None:
         """Create the collection if it doesn't exist, with keyword indexes on
-        the fields every hot filter uses."""
-        collections = await self._client.get_collections()
-        names = [c.name for c in collections.collections]
-        if self._collection_name not in names:
-            await self._client.create_collection(
-                collection_name=self._collection_name,
-                vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
-            )
-        await self.ensure_payload_indexes({
-            "user_id": "keyword",
-            "memory_layer": "keyword",
-            "is_deprecated": "bool",
-            "project": "keyword",
-            "session_id": "keyword",
-            "type": "keyword",
-        })
+        the fields every hot filter uses. Idempotent. This is the ONLY place a
+        collection is created: writers reach it explicitly (set_project, the
+        startup default) or through `_write`'s recreate-on-404."""
+        if not await self.collection_exists():
+            try:
+                await self._client.create_collection(
+                    collection_name=self._collection_name,
+                    vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
+                )
+            except UnexpectedResponse as exc:
+                # Two writers raced to create it: the loser's 409 is success.
+                if exc.status_code != 409:
+                    raise
+        await self.ensure_payload_indexes(self.payload_schema())
+
+    async def _write(self, op: Callable[[], Awaitable[T]]) -> T:
+        """Run a write; if the collection was deleted under a running server,
+        recreate it (with its payload indexes) and retry once."""
+        try:
+            return await op()
+        except Exception as exc:
+            if not is_missing_collection(exc):
+                raise
+            await self.init_collection()
+            return await op()
+
+    async def _scroll(self, **kwargs: Any) -> tuple[list[Any], Any]:
+        """One scroll page; a missing collection scrolls as empty."""
+        page = await self._read(
+            lambda: self._client.scroll(collection_name=self._collection_name, **kwargs),
+            None,
+        )
+        return ([], None) if page is None else (list(page[0]), page[1])
+
+    async def _read(self, op: Callable[[], Awaitable[T]], empty: T) -> T:
+        """Run a read; a missing collection reads as empty. Never creates."""
+        try:
+            return await op()
+        except Exception as exc:
+            if is_missing_collection(exc):
+                return empty
+            raise
 
     async def ensure_payload_indexes(self, schema: dict[str, Any]) -> None:
         """Idempotently create payload indexes. Values are either a Qdrant
@@ -124,33 +194,44 @@ class QdrantStorage:
 
     async def upsert_points(self, points: list[PointStruct]) -> None:
         if points:
-            await self._client.upsert(collection_name=self._collection_name, points=points)
+            await self._write(
+                lambda: self._client.upsert(collection_name=self._collection_name, points=points)
+            )
 
     async def retrieve_points(
         self, ids: list[str], with_payload: bool = True, with_vectors: bool = False
     ) -> list[Any]:
         if not ids:
             return []
-        return await self._client.retrieve(
-            collection_name=self._collection_name,
-            ids=ids,
-            with_payload=with_payload,
-            with_vectors=with_vectors,
+        return await self._read(
+            lambda: self._client.retrieve(
+                collection_name=self._collection_name,
+                ids=ids,
+                with_payload=with_payload,
+                with_vectors=with_vectors,
+            ),
+            [],
         )
 
     async def set_payload(self, payload: dict[str, Any], ids: list[str]) -> None:
         """Merge payload keys into existing points by id (no vector change)."""
         if ids:
-            await self._client.set_payload(
-                collection_name=self._collection_name,
-                payload=payload,
-                points=ids,  # type: ignore[arg-type]  # list[str] is a valid id list; list is invariant
+            await self._read(
+                lambda: self._client.set_payload(
+                    collection_name=self._collection_name,
+                    payload=payload,
+                    points=ids,  # type: ignore[arg-type]  # list[str] is a valid id list; list is invariant
+                ),
+                None,
             )
 
     async def delete_by_conditions(self, conditions: list[Any]) -> None:
-        await self._client.delete(
-            collection_name=self._collection_name,
-            points_selector=Filter(must=conditions),
+        await self._read(
+            lambda: self._client.delete(
+                collection_name=self._collection_name,
+                points_selector=Filter(must=conditions),
+            ),
+            None,
         )
 
     async def scroll_by_conditions(
@@ -160,15 +241,13 @@ class QdrantStorage:
         offset: Any = None,
         with_payload: bool = True,
     ) -> tuple[list[Any], Any]:
-        records, next_offset = await self._client.scroll(
-            collection_name=self._collection_name,
+        return await self._scroll(
             scroll_filter=Filter(must=conditions),
             limit=limit,
             offset=offset,
             with_payload=with_payload,
             with_vectors=False,
         )
-        return records, next_offset
 
     async def text_search(self, conditions: list[Any], limit: int = 20) -> list[Any]:
         """Keyword lookup via a scroll with MatchText/MatchValue conditions —
@@ -200,7 +279,9 @@ class QdrantStorage:
                 "created_at": item.created_at.isoformat(),
             },
         )
-        await self._client.upsert(collection_name=self._collection_name, points=[point])
+        await self._write(
+            lambda: self._client.upsert(collection_name=self._collection_name, points=[point])
+        )
         return item.id
 
     async def skill_upsert(
@@ -235,7 +316,26 @@ class QdrantStorage:
                 },
             },
         )
-        await self._client.upsert(collection_name=self._collection_name, points=[point])
+        await self._write(
+            lambda: self._client.upsert(collection_name=self._collection_name, points=[point])
+        )
+
+    async def query_dense(
+        self, vector: list[float], conditions: list[Any], limit: int
+    ) -> list[Any]:
+        """Dense query with must-conditions, returning raw points (empty when
+        the collection does not exist)."""
+        response = await self._read(
+            lambda: self._client.query_points(
+                collection_name=self._collection_name,
+                query=vector,
+                query_filter=Filter(must=list(conditions)),
+                limit=limit,
+                with_payload=True,
+            ),
+            None,
+        )
+        return [] if response is None else list(response.points)
 
     async def search(
         self,
@@ -275,15 +375,18 @@ class QdrantStorage:
                 FieldCondition(key="type", match=MatchValue(value=type_filter))
             )
 
-        response = await self._client.query_points(
-            collection_name=self._collection_name,
-            query=query_vector,
-            query_filter=Filter(must=conditions),
-            limit=top_k,
-            score_threshold=score_threshold,
-            with_payload=True,
+        response = await self._read(
+            lambda: self._client.query_points(
+                collection_name=self._collection_name,
+                query=query_vector,
+                query_filter=Filter(must=conditions),
+                limit=top_k,
+                score_threshold=score_threshold,
+                with_payload=True,
+            ),
+            None,
         )
-        results = response.points
+        results = [] if response is None else response.points
 
         items = []
         for r in results:
@@ -333,12 +436,7 @@ class QdrantStorage:
     async def get_by_id(self, item_id: str) -> ContextItem | None:
         """Fetch a single point by ID — no scan, no user filter (caller must
         enforce ownership on the returned item)."""
-        records = await self._client.retrieve(
-            collection_name=self._collection_name,
-            ids=[str(uuid.UUID(item_id))],
-            with_payload=True,
-            with_vectors=False,
-        )
+        records = await self.retrieve_points([str(uuid.UUID(item_id))])
         if not records:
             return None
         r = records[0]
@@ -346,31 +444,34 @@ class QdrantStorage:
 
     async def get_vector(self, item_id: str) -> list[float] | None:
         """Fetch a point's stored embedding by ID (None if the point is missing)."""
-        records = await self._client.retrieve(
-            collection_name=self._collection_name,
-            ids=[str(uuid.UUID(item_id))],
-            with_payload=False,
-            with_vectors=True,
+        records = await self.retrieve_points(
+            [str(uuid.UUID(item_id))], with_payload=False, with_vectors=True
         )
         if not records or records[0].vector is None:
             return None
         vector = records[0].vector
-        return list(vector) if isinstance(vector, list) else None  # type: ignore[arg-type]  # dense vector is list[float]
+        return list(vector) if isinstance(vector, list) else None  # dense vector is list[float]
 
     async def delete(self, item_id: str) -> None:
         """Delete a single point by ID."""
-        await self._client.delete(
-            collection_name=self._collection_name,
-            points_selector=[str(uuid.UUID(item_id))],
+        await self._read(
+            lambda: self._client.delete(
+                collection_name=self._collection_name,
+                points_selector=[str(uuid.UUID(item_id))],
+            ),
+            None,
         )
 
     async def delete_by_user(self, user_id: str) -> None:
         """Delete all points belonging to a user."""
-        await self._client.delete(
-            collection_name=self._collection_name,
-            points_selector=Filter(
-                must=[FieldCondition(key="user_id", match=MatchValue(value=user_id))]
+        await self._read(
+            lambda: self._client.delete(
+                collection_name=self._collection_name,
+                points_selector=Filter(
+                    must=[FieldCondition(key="user_id", match=MatchValue(value=user_id))]
+                ),
             ),
+            None,
         )
 
     async def touch(self, item_ids: list[str]) -> None:
@@ -397,10 +498,13 @@ class QdrantStorage:
         }
         if reason:
             payload["deprecated_reason"] = reason
-        await self._client.set_payload(
-            collection_name=self._collection_name,
-            payload=payload,
-            points=[str(uuid.UUID(item_id))],
+        await self._read(
+            lambda: self._client.set_payload(
+                collection_name=self._collection_name,
+                payload=payload,
+                points=[str(uuid.UUID(item_id))],
+            ),
+            None,
         )
 
     async def get_item(self, item_id: str) -> dict[str, Any] | None:
@@ -412,12 +516,7 @@ class QdrantStorage:
             point_id = str(uuid.UUID(item_id))
         except ValueError:
             return None
-        records = await self._client.retrieve(
-            collection_name=self._collection_name,
-            ids=[point_id],
-            with_payload=True,
-            with_vectors=False,
-        )
+        records = await self.retrieve_points([point_id])
         if not records:
             return None
         payload = dict(records[0].payload or {})
@@ -426,24 +525,33 @@ class QdrantStorage:
 
     async def set_pinned(self, item_id: str, pinned: bool) -> None:
         """Pin or unpin a point by updating its payload in place."""
-        await self._client.set_payload(
-            collection_name=self._collection_name,
-            payload={"is_pinned": pinned},
-            points=[str(uuid.UUID(item_id))],
+        await self._read(
+            lambda: self._client.set_payload(
+                collection_name=self._collection_name,
+                payload={"is_pinned": pinned},
+                points=[str(uuid.UUID(item_id))],
+            ),
+            None,
         )
 
     async def undeprecate(self, item_id: str) -> None:
         """Clear deprecation: is_deprecated false, deprecated_at/reason removed."""
         point: list[Any] = [str(uuid.UUID(item_id))]
-        await self._client.set_payload(
-            collection_name=self._collection_name,
-            payload={"is_deprecated": False},
-            points=point,
+        await self._read(
+            lambda: self._client.set_payload(
+                collection_name=self._collection_name,
+                payload={"is_deprecated": False},
+                points=point,
+            ),
+            None,
         )
-        await self._client.delete_payload(
-            collection_name=self._collection_name,
-            keys=["deprecated_at", "deprecated_reason"],
-            points=point,
+        await self._read(
+            lambda: self._client.delete_payload(
+                collection_name=self._collection_name,
+                keys=["deprecated_at", "deprecated_reason"],
+                points=point,
+            ),
+            None,
         )
 
     async def scan_all_items(
@@ -474,8 +582,7 @@ class QdrantStorage:
 
         scroll_filter = Filter(must=conditions) if conditions else None
 
-        results, next_page = await self._client.scroll(
-            collection_name=self._collection_name,
+        results, next_page = await self._scroll(
             scroll_filter=scroll_filter,
             limit=limit,
             offset=offset,
@@ -496,9 +603,12 @@ class QdrantStorage:
 
     async def hard_delete(self, item_id: str) -> None:
         """Permanently remove a point from the collection."""
-        await self._client.delete(
-            collection_name=self._collection_name,
-            points_selector=[str(uuid.UUID(item_id))],
+        await self._read(
+            lambda: self._client.delete(
+                collection_name=self._collection_name,
+                points_selector=[str(uuid.UUID(item_id))],
+            ),
+            None,
         )
 
     async def get_all_collections(self) -> list[str]:
@@ -541,8 +651,7 @@ class QdrantStorage:
         items: list[ContextItem] = []
         offset: Any = None
         while True:
-            results, offset = await self._client.scroll(
-                collection_name=self._collection_name,
+            results, offset = await self._scroll(
                 scroll_filter=Filter(must=conditions),
                 limit=page_size,
                 offset=offset,
@@ -589,12 +698,19 @@ class QdrantStorage:
                 FieldCondition(key="session_id", match=MatchValue(value=session_id))
             )
 
-        result = await self._client.count(
-            collection_name=self._collection_name,
-            count_filter=Filter(must=conditions),
-            exact=True,
+        return await self._count(Filter(must=conditions))
+
+    async def _count(self, count_filter: Filter | None) -> int:
+        """Exact point count; a missing collection counts as 0."""
+        result = await self._read(
+            lambda: self._client.count(
+                collection_name=self._collection_name,
+                count_filter=count_filter,
+                exact=True,
+            ),
+            None,
         )
-        return result.count
+        return 0 if result is None else int(result.count)
 
     async def collection_stats(self) -> dict[str, Any]:
         """Aggregate counts for the whole collection, no user filter — dashboard use.
@@ -604,12 +720,7 @@ class QdrantStorage:
         not_deprecated = FieldCondition(key="is_deprecated", match=MatchValue(value=False))
 
         async def _count(conditions: list[Any]) -> int:
-            result = await self._client.count(
-                collection_name=self._collection_name,
-                count_filter=Filter(must=conditions) if conditions else None,
-                exact=True,
-            )
-            return result.count
+            return await self._count(Filter(must=conditions) if conditions else None)
 
         total = await _count([])
         active = await _count([not_deprecated])
