@@ -262,7 +262,10 @@ class Boom:
         raise AssertionError(f"Qdrant routing touched: {name}")
 
 
-async def test_postgres_only_tools_do_not_route() -> None:
+async def test_postgres_only_tools_do_not_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    # SkillService builds an embedder when it is constructed; keep the test hermetic
+    # (no OpenAI client, no key needed, whatever openai version is installed).
+    monkeypatch.setattr("src.core.skill.get_embedder", lambda: object())
     srv = SynatyxMCPServer.__new__(SynatyxMCPServer)
     srv._project_manager = Boom()  # type: ignore[assignment]
     srv._default_qdrant = Boom()  # type: ignore[assignment]
